@@ -16,6 +16,7 @@ import {
 } from "../pi-extension/subagents/harness/index.ts";
 import type { ResolvedRuntimePlan } from "../pi-extension/subagents/runtime-routing.ts";
 import type { SubagentResultContext } from "../pi-extension/subagents/harness/types.ts";
+import { createCommandShell } from "../pi-extension/subagents/terminal.ts";
 
 function createMockLaunchContext(overrides?: Partial<SubagentLaunchContext>): SubagentLaunchContext {
   const runtimePlan: ResolvedRuntimePlan = {
@@ -47,7 +48,7 @@ function createMockLaunchContext(overrides?: Partial<SubagentLaunchContext>): Su
     inheritsConversationContext: true,
     taskDelivery: "direct",
     subagentsDir: "/path/to/subagents",
-    shellQuote: (s: string) => `'${s.replace(/'/g, "'\\''")}'`,
+    shell: createCommandShell("posix"),
     ...overrides,
   };
 }
@@ -71,6 +72,23 @@ function createMockResultContext(overrides?: Partial<SubagentResultContext>): Su
     ...overrides,
   };
 }
+
+describe("command shells", () => {
+  it("builds PowerShell-native cwd, environment, and completion commands", () => {
+    const shell = createCommandShell("powershell");
+    const command = shell.withCompletionSentinel(
+      shell.withEnvironment(shell.withCwd("pi --session 'C:\\Temp\\child.jsonl'", "C:\\work dir"), {
+        PI_SUBAGENT_NAME: "O'Brien",
+      }),
+    );
+
+    assert.equal(shell.scriptExtension, ".ps1");
+    assert.match(command, /Set-Location -LiteralPath 'C:\\work dir'/);
+    assert.match(command, /\$env:PI_SUBAGENT_NAME = 'O''Brien'/);
+    assert.match(command, /\$LASTEXITCODE/);
+    assert.match(command, /__SUBAGENT_DONE_\{0\}__/);
+  });
+});
 
 describe("Harness Drivers Registry", () => {
   it("resolves default built-in drivers by id case-insensitively", () => {

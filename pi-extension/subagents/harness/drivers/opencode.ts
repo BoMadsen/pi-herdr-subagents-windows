@@ -25,7 +25,7 @@ export class OpenCodeHarnessDriver implements HarnessDriver {
       effectiveModel,
       effectiveCwd,
       surface,
-      shellQuote,
+      shell,
       inheritsConversationContext,
       roleBlock,
       modeHint,
@@ -39,22 +39,21 @@ export class OpenCodeHarnessDriver implements HarnessDriver {
     const cmdParts: string[] = ["opencode", "run"];
 
     if (effectiveModel) {
-      cmdParts.push("--model", shellQuote(effectiveModel));
+      cmdParts.push("--model", shell.quote(effectiveModel));
     }
 
     const sp = params.systemPrompt ?? agentDefs?.body;
     if (sp) {
-      cmdParts.push("--system-prompt", shellQuote(sp));
+      cmdParts.push("--system-prompt", shell.quote(sp));
     }
 
     if (params.resumeSessionId) {
-      cmdParts.push("--session", shellQuote(params.resumeSessionId));
+      cmdParts.push("--session", shell.quote(params.resumeSessionId));
     }
 
-    cmdParts.push(shellQuote(fullTask));
+    cmdParts.push(shell.quote(fullTask));
 
-    const cdPrefix = effectiveCwd ? `cd ${shellQuote(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = shell.withCompletionSentinel(shell.withCwd(cmdParts.join(" "), effectiveCwd));
 
     return {
       command,

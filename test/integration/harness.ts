@@ -31,7 +31,7 @@ import {
   readPaneAsync,
   closePane,
   interruptPane,
-  shellQuote,
+  getCommandShell,
 } from "../../pi-extension/subagents/terminal.ts";
 
 type MuxBackend = "herdr";
@@ -45,7 +45,7 @@ export {
   readPaneAsync,
   closePane,
   interruptPane,
-  shellQuote,
+  getCommandShell,
 };
 export type { MuxBackend };
 
@@ -258,20 +258,24 @@ export function startPi(
   // snapshot). `-ne` disables extension auto-discovery, `-e <path>` loads the
   // current branch's source directly. Without this, the tests silently run
   // against whatever version is checked out under `~/.pi/agent/git/...`.
+  const shell = getCommandShell();
   const cmd = [
-    `cd ${shellQuote(testDir)} &&`,
-    `pi`,
-    `-ne`,
-    `-e ${shellQuote(EXTENSION_SOURCE)}`,
-    `--model ${shellQuote(model)}`,
+    "pi",
+    "-ne",
+    `-e ${shell.quote(EXTENSION_SOURCE)}`,
+    `--model ${shell.quote(model)}`,
     extra,
-    shellQuote(task),
+    shell.quote(task),
   ]
     .filter(Boolean)
     .join(" ");
+  const withCwd = shell.withCwd(cmd, testDir);
+  const complete = shell.kind === "powershell"
+    ? `${withCwd}; $testExitCode = $LASTEXITCODE; Write-Output ("__TEST_DONE_{0}__" -f $testExitCode)`
+    : `${withCwd}; echo '__TEST_DONE_'$?'__'`;
 
-  runScriptInPane(surface, `${cmd}; echo '__TEST_DONE_'$?'__'`, {
-    scriptPath: join(testDir, `test-launch-${Date.now()}.sh`),
+  runScriptInPane(surface, complete, {
+    scriptPath: join(testDir, `test-launch-${Date.now()}${shell.scriptExtension}`),
   });
 }
 

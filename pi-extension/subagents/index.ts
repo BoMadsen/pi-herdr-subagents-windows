@@ -19,7 +19,7 @@ import {
   runScriptInPane,
   closePane,
   interruptPane,
-  shellQuote,
+  getCommandShell,
   readPane,
   readPaneAsync,
   inspectPane,
@@ -81,6 +81,7 @@ import {
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const SUBAGENTS_DIR = dirname(fileURLToPath(import.meta.url));
+const commandShell = getCommandShell();
 
 // Survive /reload: replace presentation timers while keeping active completion
 // watchers and their registry alive. Old module closures continue watching the
@@ -279,11 +280,11 @@ function parseSessionMode(value: string | undefined): SubagentSessionMode | unde
 }
 
 function parseAgentDefinition(content: string, fallbackName: string): AgentDefinition | null {
-  const match = content.match(/^---\n([\s\S]*?)\n---/);
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) return null;
 
   const frontmatter = match[1];
-  const body = content.replace(/^---\n[\s\S]*?\n---\n*/, "").trim();
+  const body = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
   const systemPromptMode = getFrontmatterValue(frontmatter, "system-prompt");
 
   return {
@@ -1229,7 +1230,7 @@ async function launchSubagent(
     modeHint,
     summaryInstruction,
     subagentsDir: SUBAGENTS_DIR,
-    shellQuote,
+    shell: commandShell,
   });
 
   const launchScriptName = `${(params.name || "subagent")
@@ -1237,7 +1238,7 @@ async function launchSubagent(
     .replace(/[^a-z0-9\s-]/g, "")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
+    .replace(/^-|-$/g, "") || "subagent"}-${id}${commandShell.scriptExtension}`;
   const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
 
   runScriptInPane(surface, built.command, {
@@ -1924,11 +1925,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
 
         // Build pi resume command
-        const parts = ["pi", "--session", shellQuote(params.sessionPath)];
+        const parts = ["pi", "--session", commandShell.quote(params.sessionPath)];
 
         // Load subagent-done extension so the agent can self-terminate if needed
         const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
-        parts.push("-e", shellQuote(subagentDonePath));
+        parts.push("-e", commandShell.quote(subagentDonePath));
 
         const sessionId = ctx.sessionManager.getSessionId();
         const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
@@ -1950,24 +1951,26 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           );
           mkdirSync(dirname(resumeMsgFile), { recursive: true });
           writeFileSync(resumeMsgFile, params.message, "utf8");
-          parts.push(shellQuote(`@${resumeMsgFile}`));
+          parts.push(commandShell.quote(`@${resumeMsgFile}`));
         }
 
-        // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
-        const resumeEnvParts: string[] = [];
+        // Propagate the subagent context into the resumed process.
+        const resumeEnvironment: Record<string, string> = {
+          PI_SUBAGENT_NAME: name,
+          PI_SUBAGENT_SESSION: params.sessionPath,
+          PI_SUBAGENT_ID: id,
+          PI_SUBAGENT_ACTIVITY_FILE: activityFile,
+        };
         if (process.env.PI_CODING_AGENT_DIR) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellQuote(process.env.PI_CODING_AGENT_DIR)}`);
+          resumeEnvironment.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
         }
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellQuote(name)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellQuote(params.sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellQuote(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellQuote(activityFile)}`);
         if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+          resumeEnvironment.PI_SUBAGENT_AUTO_EXIT = "1";
         }
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
 
-        const command = `${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+        const command = commandShell.withCompletionSentinel(
+          commandShell.withEnvironment(parts.join(" "), resumeEnvironment),
+        );
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
@@ -1976,7 +1979,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             .replace(/[^a-z0-9\s-]/g, "")
             .replace(/\s+/g, "-")
             .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
+            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}${commandShell.scriptExtension}`,
         );
         runScriptInPane(surface, command, {
           scriptPath: launchScriptFile,

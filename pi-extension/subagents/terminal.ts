@@ -18,6 +18,16 @@ import {
 
 export type PaneId = string;
 export type SplitDirection = "right" | "down";
+export type CommandShellKind = "posix" | "powershell";
+
+export interface CommandShell {
+  readonly kind: CommandShellKind;
+  readonly scriptExtension: ".sh" | ".ps1";
+  quote(value: string): string;
+  withCwd(command: string, cwd?: string): string;
+  withEnvironment(command: string, environment?: Record<string, string>): string;
+  withCompletionSentinel(command: string): string;
+}
 
 const SETUP_HINT = "Start pi inside herdr (`herdr`, then run `pi`).";
 
@@ -33,8 +43,61 @@ function assertTerminalAvailable(): void {
   if (!isTerminalAvailable()) throw new Error(`herdr is not available. ${SETUP_HINT}`);
 }
 
-export function shellQuote(value: string): string {
+function quotePosix(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+function quotePowerShell(value: string): string {
+  return "'" + value.replace(/'/g, "''") + "'";
+}
+
+export function createCommandShell(kind: CommandShellKind = process.platform === "win32" ? "powershell" : "posix"): CommandShell {
+  if (kind === "powershell") {
+    return {
+      kind,
+      scriptExtension: ".ps1",
+      quote: quotePowerShell,
+      withCwd(command, cwd) {
+        return cwd ? `Set-Location -LiteralPath ${quotePowerShell(cwd)}; ${command}` : command;
+      },
+      withEnvironment(command, environment) {
+        const assignments = Object.entries(environment ?? {})
+          .map(([key, value]) => `$env:${key} = ${quotePowerShell(value)}`);
+        return assignments.length > 0 ? `${assignments.join("; ")}; ${command}` : command;
+      },
+      withCompletionSentinel(command) {
+        return `${command}; $subagentExitCode = $LASTEXITCODE; Write-Output ("__SUBAGENT_DONE_{0}__" -f $subagentExitCode)`;
+      },
+    };
+  }
+
+  return {
+    kind,
+    scriptExtension: ".sh",
+    quote: quotePosix,
+    withCwd(command, cwd) {
+      return cwd ? `cd ${quotePosix(cwd)} && ${command}` : command;
+    },
+    withEnvironment(command, environment) {
+      const assignments = Object.entries(environment ?? {})
+        .map(([key, value]) => `${key}=${quotePosix(value)}`);
+      return assignments.length > 0 ? `${assignments.join(" ")} ${command}` : command;
+    },
+    withCompletionSentinel(command) {
+      return `${command}; echo '__SUBAGENT_DONE_'$?'__'`;
+    },
+  };
+}
+
+const commandShell = createCommandShell();
+
+/** Quote text for the shell used by subagent panes on this platform. */
+export function shellQuote(value: string): string {
+  return commandShell.quote(value);
+}
+
+export function getCommandShell(): CommandShell {
+  return commandShell;
 }
 
 /** Create a new herdr tab and return its root pane ID. */
@@ -79,16 +142,19 @@ export function runScriptInPane(
     join(
       tmpdir(),
       "pi-herdr-subagent-scripts",
-      `cmd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.sh`,
+      `cmd-${Date.now()}-${Math.random().toString(16).slice(2, 8)}${commandShell.scriptExtension}`,
     );
   mkdirSync(dirname(scriptPath), { recursive: true });
 
-  const scriptLines = ["#!/bin/bash"];
+  const scriptLines = commandShell.kind === "posix" ? ["#!/bin/bash"] : [];
   if (options?.scriptPreamble) scriptLines.push(options.scriptPreamble.trimEnd());
   scriptLines.push(command);
   writeFileSync(scriptPath, `${scriptLines.join("\n")}\n`, { mode: 0o755 });
 
-  runInPane(paneId, `bash ${shellQuote(scriptPath)}`);
+  const launcher = commandShell.kind === "powershell"
+    ? `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${commandShell.quote(scriptPath)}`
+    : `bash ${commandShell.quote(scriptPath)}`;
+  runInPane(paneId, launcher);
   return scriptPath;
 }
 

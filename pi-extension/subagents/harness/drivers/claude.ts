@@ -1,4 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   HarnessDriver,
@@ -11,7 +12,7 @@ import type { ResolvedRuntimePlan, ThinkingLevel } from "../../runtime-routing.t
 import { extractPaneSummary } from "../pane-summary.ts";
 
 const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? "/tmp",
+  process.env.HOME ?? tmpdir(),
   ".pi", "agent", "sessions", "claude-code",
 );
 
@@ -57,39 +58,41 @@ export class ClaudeHarnessDriver implements HarnessDriver {
       subagentsDir,
       effectiveCwd,
       surface,
-      shellQuote,
+      shell,
     } = context;
 
-    const sentinelFile = `/tmp/pi-claude-${params.id}-done`;
+    const sentinelFile = join(tmpdir(), `pi-claude-${params.id}-done`);
     const pluginDir = join(subagentsDir, "plugin");
 
     const cmdParts: string[] = [];
-    cmdParts.push(`PI_CLAUDE_SENTINEL=${shellQuote(sentinelFile)}`);
     cmdParts.push("claude");
     cmdParts.push("--dangerously-skip-permissions");
 
     if (existsSync(pluginDir)) {
-      cmdParts.push("--plugin-dir", shellQuote(pluginDir));
+      cmdParts.push("--plugin-dir", shell.quote(pluginDir));
     }
 
     if (effectiveModel) {
-      cmdParts.push("--model", shellQuote(effectiveModel));
+      cmdParts.push("--model", shell.quote(effectiveModel));
     }
 
     const sp = params.systemPrompt ?? agentDefs?.body;
     if (sp) {
-      cmdParts.push("--append-system-prompt", shellQuote(sp));
+      cmdParts.push("--append-system-prompt", shell.quote(sp));
     }
 
     if (params.resumeSessionId) {
-      cmdParts.push("--resume", shellQuote(params.resumeSessionId));
+      cmdParts.push("--resume", shell.quote(params.resumeSessionId));
     }
 
     // Pass the task as prompt
-    cmdParts.push(shellQuote(params.task));
+    cmdParts.push(shell.quote(params.task));
 
-    const cdPrefix = effectiveCwd ? `cd ${shellQuote(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = shell.withCompletionSentinel(
+      shell.withCwd(shell.withEnvironment(cmdParts.join(" "), {
+        PI_CLAUDE_SENTINEL: sentinelFile,
+      }), effectiveCwd),
+    );
 
     return {
       command,

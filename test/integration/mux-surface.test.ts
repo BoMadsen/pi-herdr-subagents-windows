@@ -10,6 +10,8 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   getAvailableBackends,
   setBackend,
@@ -179,9 +181,12 @@ for (const backend of backends) {
       await sleep(1000);
 
       const marker = uniqueId();
-      const filePath = `/tmp/pi-mux-test-${marker}.txt`;
+      const filePath = join(tmpdir(), `pi-mux-test-${marker}.txt`);
 
-      runInPane(surface, `echo "FILE_${marker}" > ${filePath} && echo "WRITTEN_${marker}"`);
+      const writeCommand = process.platform === "win32"
+        ? `Set-Content -LiteralPath '${filePath.replace(/'/g, "''")}' -Value 'FILE_${marker}'; Write-Output 'WRITTEN_${marker}'`
+        : `echo "FILE_${marker}" > ${filePath} && echo "WRITTEN_${marker}"`;
+      runInPane(surface, writeCommand);
 
       await waitForScreen(surface, new RegExp(`WRITTEN_${marker}`), 10_000, 50);
       const content = await waitForFile(filePath, 10_000, new RegExp(`FILE_${marker}`));
@@ -198,7 +203,7 @@ for (const backend of backends) {
       await sleep(1000);
 
       const marker = uniqueId();
-      const byteFile = `/tmp/pi-mux-escape-${marker}.txt`;
+      const byteFile = join(tmpdir(), `pi-mux-escape-${marker}.txt`);
       trackTempFile(env, byteFile);
 
       const nodeProgram =

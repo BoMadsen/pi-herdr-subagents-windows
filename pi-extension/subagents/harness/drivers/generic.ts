@@ -30,7 +30,7 @@ export class GenericHarnessDriver implements HarnessDriver {
       effectiveModel,
       effectiveCwd,
       surface,
-      shellQuote,
+      shell,
       inheritsConversationContext,
       roleBlock,
       modeHint,
@@ -49,11 +49,11 @@ export class GenericHarnessDriver implements HarnessDriver {
       // replacer function (not a string) so that "$$", "$&", etc. in
       // untrusted task/model/cwd text are inserted literally instead of
       // being interpreted as String.replace() special patterns.
-      const quotedModel = effectiveModel ? shellQuote(effectiveModel) : "";
-      const quotedTask = shellQuote(fullTask);
-      const quotedCwd = effectiveCwd ? shellQuote(effectiveCwd) : ".";
-      const quotedName = shellQuote(params.name);
-      const quotedId = shellQuote(params.id);
+      const quotedModel = effectiveModel ? shell.quote(effectiveModel) : "";
+      const quotedTask = shell.quote(fullTask);
+      const quotedCwd = effectiveCwd ? shell.quote(effectiveCwd) : ".";
+      const quotedName = shell.quote(params.name);
+      const quotedId = shell.quote(params.id);
       commandBody = template
         .replace(/\{model\}/g, () => quotedModel)
         .replace(/\{task\}/g, () => quotedTask)
@@ -66,20 +66,19 @@ export class GenericHarnessDriver implements HarnessDriver {
       const cmdParts: string[] = [binary];
 
       if (effectiveModel) {
-        cmdParts.push("--model", shellQuote(effectiveModel));
+        cmdParts.push("--model", shell.quote(effectiveModel));
       }
 
       const sp = params.systemPrompt ?? agentDefs?.body;
       if (sp) {
-        cmdParts.push("--system-prompt", shellQuote(sp));
+        cmdParts.push("--system-prompt", shell.quote(sp));
       }
 
-      cmdParts.push(shellQuote(fullTask));
+      cmdParts.push(shell.quote(fullTask));
       commandBody = cmdParts.join(" ");
     }
 
-    const cdPrefix = effectiveCwd ? `cd ${shellQuote(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${commandBody}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = shell.withCompletionSentinel(shell.withCwd(commandBody, effectiveCwd));
 
     return {
       command,

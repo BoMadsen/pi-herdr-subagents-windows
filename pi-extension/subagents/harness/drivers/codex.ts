@@ -26,7 +26,7 @@ export class CodexHarnessDriver implements HarnessDriver {
       effectiveThinking,
       effectiveCwd,
       surface,
-      shellQuote,
+      shell,
       inheritsConversationContext,
       roleBlock,
       modeHint,
@@ -40,22 +40,21 @@ export class CodexHarnessDriver implements HarnessDriver {
     const cmdParts: string[] = ["codex"];
 
     if (effectiveModel) {
-      cmdParts.push("--model", shellQuote(effectiveModel));
+      cmdParts.push("--model", shell.quote(effectiveModel));
     }
 
     if (effectiveThinking && ["low", "medium", "high"].includes(effectiveThinking)) {
-      cmdParts.push("--reasoning-effort", shellQuote(effectiveThinking));
+      cmdParts.push("--reasoning-effort", shell.quote(effectiveThinking));
     }
 
     const sp = params.systemPrompt ?? agentDefs?.body;
     if (sp) {
-      cmdParts.push("--system-prompt", shellQuote(sp));
+      cmdParts.push("--system-prompt", shell.quote(sp));
     }
 
-    cmdParts.push(shellQuote(fullTask));
+    cmdParts.push(shell.quote(fullTask));
 
-    const cdPrefix = effectiveCwd ? `cd ${shellQuote(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = shell.withCompletionSentinel(shell.withCwd(cmdParts.join(" "), effectiveCwd));
 
     return {
       command,

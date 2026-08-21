@@ -1,5 +1,6 @@
 import type { ResolvedRuntimePlan, ThinkingLevel } from "../runtime-routing.ts";
 import type { CompletionResult } from "../completion.ts";
+import type { CommandShell } from "../terminal.ts";
 
 export interface SubagentLaunchParams {
   id: string;
@@ -55,7 +56,7 @@ export interface SubagentLaunchContext {
   modeHint?: string;
   summaryInstruction?: string;
   subagentsDir: string;
-  shellQuote: (s: string) => string;
+  shell: CommandShell;
 }
 
 export interface BuiltHarnessCommand {
