@@ -2124,10 +2124,33 @@ describe("tool registration", () => {
       (subagentsModule as any).default(api);
       assert.equal(registeredTools.some((tool) => tool.name === "subagent"), true);
       assert.equal(registeredTools.some((tool) => tool.name === "subagent_interrupt"), true);
+      assert.equal(registeredTools.some((tool) => tool.name === "subagent_resume"), true);
     } finally {
       delete process.env.PI_DENY_TOOLS;
     }
   });
+
+  for (const denyList of [undefined, "", "bash"]) {
+    it(`blocks child spawning and resuming with deny list ${JSON.stringify(denyList)}`, () => {
+      const previousId = process.env.PI_SUBAGENT_ID;
+      const previousDenyList = process.env.PI_DENY_TOOLS;
+      process.env.PI_SUBAGENT_ID = "child-test";
+      restoreEnvVar("PI_DENY_TOOLS", denyList);
+      try {
+        const { api, registeredTools, registeredCommands } = createMockExtensionApi();
+        (subagentsModule as any).default(api);
+        assert.equal(registeredTools.some((tool) => tool.name === "subagent"), false);
+        assert.equal(registeredTools.some((tool) => tool.name === "subagent_resume"), false);
+        assert.equal(registeredTools.some((tool) => tool.name === "subagents_list"), true);
+        for (const name of ["iterate", "subagent", "plan"]) {
+          assert.equal(registeredCommands.some((command) => command.name === name), false);
+        }
+      } finally {
+        restoreEnvVar("PI_SUBAGENT_ID", previousId);
+        restoreEnvVar("PI_DENY_TOOLS", previousDenyList);
+      }
+    });
+  }
 
   it("applies the deny list inside a child subagent process", () => {
     process.env.PI_SUBAGENT_ID = "child-test";

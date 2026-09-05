@@ -1476,6 +1476,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       .filter(Boolean),
   );
 
+  // Children are always leaf agents, regardless of frontmatter or tool overrides.
+  // Resume also creates a new pane, so it must not bypass the spawning restriction.
+  if (process.env.PI_SUBAGENT_ID) {
+    deniedTools.add("subagent");
+    deniedTools.add("subagent_resume");
+  }
+
   const shouldRegister = (name: string) => !deniedTools.has(name);
 
   // ── subagent tool ──
@@ -2113,7 +2120,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     });
 
   // /iterate command — fork the session into a subagent
-  pi.registerCommand("iterate", {
+  if (shouldRegister("subagent")) pi.registerCommand("iterate", {
     description: "Fork session into a subagent for focused work (bugfixes, iteration)",
     handler: async (args, _ctx) => {
       const task = args.trim() || "";
@@ -2125,7 +2132,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   });
 
   // /subagent command — spawn a subagent by name
-  pi.registerCommand("subagent", {
+  if (shouldRegister("subagent")) pi.registerCommand("subagent", {
     description: "Spawn a subagent: /subagent <agent> <task>",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
@@ -2298,7 +2305,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   });
 
   // /plan command — start the full planning workflow
-  pi.registerCommand("plan", {
+  if (shouldRegister("subagent")) pi.registerCommand("plan", {
     description: "Start a planning session: /plan <what to build>",
     handler: async (args, ctx) => {
       const task = args.trim();
