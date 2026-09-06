@@ -175,7 +175,7 @@ When `activeCount === 0` (every tracked row is open), the border uses an amber a
 
 A fixed internal watchdog marks a run as `stalled` when pane inspection fails or the pane disappears without a completion sidecar; valid long-running `active` or `waiting` states do not become `stalled` just because time passes. When a run enters `stalled` or recovers from it, the parent agent receives a steer message so it can react. All other status transitions stay in the widget only.
 
-**Interactive subagents stay silent.** Long-running user-driven subagents (e.g. `planner`, or any `/iterate` fork) do not wake the parent session on `stalled`/`recovered` transitions — the user is working directly in the subagent's pane, and a steer message there would just burn an orchestrator turn on a no-op "still waiting" ping. The widget still updates normally, and activity snapshots are still recorded/classified regardless of the `interactive` setting. By default, agents with `auto-exit: true` are treated as autonomous and get stall pings; agents without it are treated as interactive and stay quiet. Override per-agent with `interactive: true|false` in frontmatter, or per-spawn with `interactive: true|false` on the tool call.
+**Interactive status notifications are optional.** `interactive: true` suppresses parent `stalled`/`recovered` messages while keeping widget updates and completion delivery. It does not keep a Pi session open. By default, auto-exiting tasks get stall notifications; explicitly persistent sessions (e.g. `planner` or `/iterate`) suppress them. Override with `interactive: true|false` in frontmatter or on the tool call.
 
 #### Configuration
 
@@ -232,6 +232,8 @@ subagent({ name: "Planner", agent: "planner", task: "Work through the design wit
 subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer", task: "..." });
 ```
 
+Pi task sessions auto-close and report back after their final settled response, including when the user has inspected the pane or sent input. Session history remains available for `subagent_resume`. Keeping a session open requires an explicit `autoExit: false` tool argument or `auto-exit: false` agent definition; `interactive: true` alone only controls notifications.
+
 ### Parameters
 
 | Parameter              | Type    | Default        | Description                                                                                       |
@@ -240,7 +242,8 @@ subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer"
 | `task`                 | string  | required       | Task prompt for the sub-agent                                                                     |
 | `agent`                | string  | —              | Load defaults from agent definition                                                               |
 | `fork`                 | boolean | `false`        | Force the full-context fork mode for this spawn, overriding any agent `session-mode` frontmatter  |
-| `interactive`          | boolean | derived        | Mark this spawn as interactive (don't wake the parent on stall/recovery). Defaults to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit`. |
+| `autoExit`             | boolean | agent or `true` | Pi session auto-close policy; tool argument → agent `auto-exit` → `true`. Set `false` only for explicitly persistent interactive sessions. |
+| `interactive`          | boolean | derived        | Suppress parent stall/recovery messages, not completion or auto-exit. Defaults to agent `interactive`, otherwise the inverse of resolved `autoExit`. |
 | `model`                | string  | agent, configured, or parent | Exact authenticated `provider/model-id`; resolution is tool argument → agent frontmatter → per-agent config → global config → parent |
 | `thinking`             | string  | agent or parent | Pi thinking level (`off` through `max`); resolution is tool argument → agent frontmatter → parent |
 | `systemPrompt`         | string  | —              | Append to system prompt                                                                           |
@@ -279,7 +282,7 @@ The `caller_ping` tool lets a subagent request help from its parent agent. When 
 - `sessionPath` (required): Path to the child session `.jsonl` file
 - `name` (optional): Display name for the resumed pane (defaults to `Resume`)
 - `message` (optional): Follow-up prompt to send after resuming
-- `autoExit` (optional): Whether the resumed session should auto-exit after its next response. Defaults to `true` for autonomous follow-up work; set `false` when resuming for an interactive handoff.
+- `autoExit` (optional): Whether the resumed Pi session should close and report back after its final settled response. Defaults to `true`; use `false` only when a persistent interactive session is explicitly wanted, not merely because the user may inspect it or send input. With `false`, final text alone does not notify the parent: the child must call `subagent_done`/`caller_ping`, or the user must exit Pi.
 
 **Interaction flow:**
 1. Child calls `caller_ping({ message: "Not sure which schema to use" })`
@@ -367,8 +370,8 @@ You are a specialized agent that does X...
 | `session-mode` | string | Default child-session mode: `standalone`, `lineage-only`, or `fork` |
 | `spawning`    | boolean | Set `false` to deny all subagent-spawning tools                                                                                                                                                                                                                             |
 | `deny-tools`  | string  | Comma-separated extension tool names to deny                                                                                                                                                                                                                                |
-| `auto-exit`   | boolean | Auto-shutdown when the agent finishes its turn — no `subagent_done` call needed. If the user sends any input, auto-exit is permanently disabled and the user takes over the session. Recommended for autonomous agents (scout, worker); not for interactive ones (planner). Also determines the default value of `interactive` (see below). |
-| `interactive` | boolean | derived        | Override whether stall/recovery transitions wake the parent session. Defaults to the inverse of `auto-exit`: autonomous agents (`auto-exit: true`) are non-interactive and get stall pings; agents without `auto-exit` are interactive and stay quiet. Explicit values take precedence. |
+| `auto-exit`   | boolean | Pi auto-close default, overridden by tool `autoExit`; defaults to `true` when omitted. Set `false` for persistent conversations. See [auto-exit](#auto-exit) for settlement and abort behavior. |
+| `interactive` | boolean | Suppress parent stall/recovery notifications without changing auto-exit or completion delivery. Defaults to the inverse of resolved auto-exit; explicit tool values override frontmatter. |
 | `cwd`         | string  | Default working directory (absolute or relative to project root)                                                                                                                                                                                                            |
 | `disable-model-invocation` | boolean | Hide this agent from discovery surfaces like `subagents_list`. The agent still remains directly invokable by explicit name via `subagent({ agent: "name", ... })`. |
 
@@ -392,36 +395,37 @@ Choose how a subagent session starts:
 ---
 name: planner
 session-mode: lineage-only
+auto-exit: false
 ---
 ```
 
 ### `auto-exit`
 
-When set to `true`, the agent session shuts down automatically as soon as the agent finishes its turn — no explicit `subagent_done` call is needed.
+Pi task agents default to automatic closing: tool `autoExit` overrides agent `auto-exit`, which defaults to `true` even for named agents without lifecycle frontmatter. Forking context and suppressing status messages do not disable it.
 
-**Behavior:**
+- On `agent_settled`, a normal final response publishes completion and shuts down the child; the parent watcher captures the summary, closes the pane, and delivers the result. The child need not remember `subagent_done`.
+- `agent_end` alone is not terminal: retries and compaction may still continue the run. Provider errors are reported as failures after settlement.
+- Manual input does not disable auto-exit. Escape/abort still leaves the interrupted session open for inspection or another prompt.
+- Files and session history survive pane closure. Resume with a follow-up when needed.
 
-- The session closes after the agent's final message (on the `agent_end` event)
-- If the user sends **any input** before the agent finishes, auto-exit is permanently disabled for that session — the user takes over interactively
-- The modeHint injected into the agent's task is adjusted accordingly: autonomous agents see "Complete your task autonomously." rather than instructions to call `subagent_done`
-
-**When to use:**
-
-- ✅ Autonomous agents (scout, worker, reviewer) that run to completion
-- ❌ Interactive agents (planner, iterate) where the user drives the session
+For a deliberately persistent conversation, use `autoExit: false` on the tool call or this agent frontmatter:
 
 ```yaml
 ---
-name: scout
-auto-exit: true
+name: planner
+auto-exit: false
 ---
 ```
+
+A persistent session stays open between turns. Final text alone does not report completion; call `subagent_done` when the task is finished, `caller_ping` to hand off a blocker, or exit Pi manually. The bundled planner explicitly opts out of auto-exit; `/iterate` and taskless `/subagent <agent>` commands pass `autoExit: false`.
+
+**Updating existing setups:** definitions that previously relied on missing `auto-exit` or only `interactive: true` to stay open must explicitly set `auto-exit: false` (or tool `autoExit: false`). Project/global definitions shadow bundled ones, so customized planners must declare their own opt-out. Run `/reload` in parent Pi sessions to use the new launch policy. Already-running children keep their original policy; reloading the parent does not stop them.
 
 ### `interactive`
 
 Controls whether status transitions (`stalled`, `recovered`) wake the parent session with a steer message.
 
-**Default:** the inverse of `auto-exit`. Autonomous agents (`auto-exit: true`) are non-interactive and ping the parent on stall/recovery; agents without `auto-exit` are interactive and stay quiet. Bare spawns with no agent defs (e.g. `/iterate` with `fork: true`) are treated as interactive.
+**Default:** agent `interactive` frontmatter, otherwise the inverse of resolved auto-exit. Both bare and named task spawns auto-exit by default and receive stall/recovery messages. This flag only controls those messages, not session lifetime or result delivery.
 
 **Why it exists:** Interactive agents can run for minutes or hours while the user thinks, types, and reads in the subagent's pane. Child snapshots still update the widget, but stalled/recovered supervision messages rarely need to wake the parent for user-driven sessions. Skipping the steer keeps the parent quiet until the child actually finishes.
 
@@ -433,7 +437,8 @@ Controls whether status transitions (`stalled`, `recovered`) wake the parent ses
 ```yaml
 ---
 name: planner
-# interactive defaults to true because auto-exit is not set
+auto-exit: false
+# interactive defaults to true for this explicitly persistent session
 ---
 ```
 

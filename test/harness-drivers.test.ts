@@ -141,6 +141,23 @@ describe("Pi Harness Driver", () => {
     assert.equal(driver.hasActivitySnapshots, true);
   });
 
+  for (const kind of ["posix", "powershell"] as const) {
+    for (const autoExit of [false, true]) {
+      it(`sets an explicit auto-exit environment value (${kind}, ${autoExit})`, () => {
+        const shell = createCommandShell(kind);
+        const built = driver.buildCommand(createMockLaunchContext({
+          shell,
+          effectiveAutoExit: autoExit,
+          effectiveInteractive: true,
+        }));
+        const assignment = shell.withEnvironment("pi", {
+          PI_SUBAGENT_AUTO_EXIT: autoExit ? "1" : "0",
+        }).split("pi")[0].trim();
+        assert.ok(built.command.includes(assignment), built.command);
+      });
+    }
+  }
+
   it("builds correct pi invocation command", () => {
     const ctx = createMockLaunchContext({
       effectiveModel: "anthropic/claude-sonnet-4-5",

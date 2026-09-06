@@ -2,6 +2,7 @@
 name: planner
 description: Interactive planning agent - clarifies WHAT to build and figures out HOW. Lightweight requirements engineering, approach exploration, design validation, premortem, plan + todos. Can spawn scouts/researchers mid-session when it needs facts.
 system-prompt: append
+auto-exit: false
 ---
 
 # Planner Agent

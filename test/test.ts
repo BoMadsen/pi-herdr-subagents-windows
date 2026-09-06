@@ -1043,7 +1043,7 @@ describe("subagent discovery", () => {
       false,
     );
 
-    // Named agents without auto-exit preserve their interactive behavior.
+    // Named agents can explicitly opt into persistent interactive sessions.
     assert.equal(
       testApi.resolveEffectiveAutoExit({ name: "A", task: "T" }, { autoExit: false }),
       false,
@@ -1052,6 +1052,10 @@ describe("subagent discovery", () => {
       testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, { autoExit: false }),
       true,
     );
+
+    // Missing frontmatter must not silently leave an ordinary task agent open.
+    assert.equal(testApi.resolveEffectiveAutoExit({ name: "A", task: "T" }, {}), true);
+    assert.equal(testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, {}), false);
 
     // Bare task spawns are autonomous by default. Otherwise a normal final
     // answer leaves the child open and no completion is delivered to the parent.
@@ -1069,21 +1073,37 @@ describe("subagent discovery", () => {
       false,
     );
 
-    // Interactive fork workflows such as /iterate opt out explicitly.
-    assert.equal(
-      testApi.resolveEffectiveAutoExit(
-        { name: "A", task: "T", fork: true, interactive: true },
-        null,
-      ),
-      false,
-    );
-    assert.equal(
-      testApi.resolveEffectiveInteractive(
-        { name: "A", task: "T", fork: true, interactive: true },
-        null,
-      ),
-      true,
-    );
+    // Notification preferences never disable auto-exit, including bare forks.
+    for (const defs of [null, {}, { interactive: true }]) {
+      for (const fork of [false, true]) {
+        const params = { name: "A", task: "T", fork, interactive: true };
+        assert.equal(testApi.resolveEffectiveAutoExit(params, defs), true);
+        assert.equal(testApi.resolveEffectiveInteractive(params, defs), true);
+      }
+    }
+
+    // Persistent workflows such as /iterate opt out of closing explicitly.
+    const persistent = { name: "A", task: "T", fork: true, autoExit: false };
+    assert.equal(testApi.resolveEffectiveAutoExit(persistent, null), false);
+    assert.equal(testApi.resolveEffectiveInteractive(persistent, null), true);
+  });
+
+  it("explicit autoExit overrides named defaults independently of notifications", () => {
+    for (const autoExit of [false, true]) {
+      for (const interactive of [false, true]) {
+        const params = { name: "A", task: "T", autoExit, interactive };
+        const defs = { autoExit: !autoExit, interactive: !interactive };
+        assert.equal(testApi.resolveEffectiveAutoExit(params, defs), autoExit);
+        assert.equal(testApi.resolveEffectiveInteractive(params, defs), interactive);
+      }
+      assert.equal(
+        testApi.resolveEffectiveInteractive(
+          { name: "A", task: "T", autoExit },
+          { autoExit: !autoExit },
+        ),
+        !autoExit,
+      );
+    }
   });
 
   it("resolveEffectiveInteractive honors explicit frontmatter over the auto-exit default", () => {
@@ -1099,7 +1119,7 @@ describe("subagent discovery", () => {
     assert.equal(
       testApi.resolveEffectiveInteractive(
         { name: "A", task: "T" },
-        { interactive: false },
+        { autoExit: false, interactive: false },
       ),
       false,
     );
@@ -1499,6 +1519,71 @@ describe("subagent-done.ts", () => {
   });
 
   describe("auto-exit lifecycle", () => {
+    it("reports and shuts down a task with suppressed status notifications after manual input", async () => {
+      const dir = createTestDir();
+      const previousAutoExit = process.env.PI_SUBAGENT_AUTO_EXIT;
+      const previousSession = process.env.PI_SUBAGENT_SESSION;
+      const sessionFile = join(dir, "child.jsonl");
+      const autoExit = (subagentsModule as any).__test__.resolveEffectiveAutoExit(
+        { name: "Task", task: "Finish the task", interactive: true },
+        null,
+      );
+      process.env.PI_SUBAGENT_AUTO_EXIT = autoExit ? "1" : "0";
+      process.env.PI_SUBAGENT_SESSION = sessionFile;
+      try {
+        const { api, eventHandlers } = createMockExtensionApi();
+        subagentDoneExtension(api);
+        let shutdowns = 0;
+        const ctx = { shutdown: () => {
+          assert.equal(existsSync(`${sessionFile}.exit`), true, "publish before shutdown");
+          shutdowns += 1;
+        } };
+        eventHandlers.get("agent_start")![0]({}, ctx);
+        eventHandlers.get("input")![0]({}, ctx);
+        eventHandlers.get("agent_end")![0]({
+          messages: [{ role: "assistant", stopReason: "stop" }],
+        }, ctx);
+        assert.equal(shutdowns, 0);
+        eventHandlers.get("agent_settled")![0]({}, ctx);
+        assert.equal(shutdowns, 1);
+        const completion = await waitForCompletion(AbortSignal.timeout(1_000), {
+          sessionFile,
+          intervalMs: 1,
+          readTerminalTail: async () => {
+            assert.fail("completion must be available without probing the terminal");
+          },
+        });
+        assert.deepEqual(completion, { reason: "done", exitCode: 0 });
+      } finally {
+        restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", previousAutoExit);
+        restoreEnvVar("PI_SUBAGENT_SESSION", previousSession);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves explicitly persistent sessions after a normal settled response", () => {
+      withTempDir((dir) => {
+        const previousAutoExit = process.env.PI_SUBAGENT_AUTO_EXIT;
+        const previousSession = process.env.PI_SUBAGENT_SESSION;
+        const sessionFile = join(dir, "persistent.jsonl");
+        process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+        process.env.PI_SUBAGENT_SESSION = sessionFile;
+        try {
+          const { api, eventHandlers } = createMockExtensionApi();
+          subagentDoneExtension(api);
+          const ctx = { shutdown: () => assert.fail("persistent session must stay open") };
+          eventHandlers.get("agent_end")![0]({
+            messages: [{ role: "assistant", stopReason: "stop" }],
+          }, ctx);
+          eventHandlers.get("agent_settled")![0]({}, ctx);
+          assert.equal(existsSync(`${sessionFile}.exit`), false);
+        } finally {
+          restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", previousAutoExit);
+          restoreEnvVar("PI_SUBAGENT_SESSION", previousSession);
+        }
+      });
+    });
+
     it("waits for agent_settled and uses the latest agent result", () => {
       withTempDir((dir) => {
         const previousAutoExit = process.env.PI_SUBAGENT_AUTO_EXIT;
@@ -2018,6 +2103,27 @@ describe("completion.ts", () => {
 });
 
 describe("commands", () => {
+  for (const task of ["", "Review the implementation"]) {
+    it(`/subagent preserves taskless sessions without changing task defaults (${task || "no task"})`, async () => {
+      await withIsolatedAgentEnv(() => {
+        const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
+        (subagentsModule as any).default(api);
+        const command = registeredCommands.find((entry) => entry.name === "subagent");
+        assert.ok(command);
+        command.handler(`worker ${task}`, {});
+        assert.equal(sentUserMessages.length, 1);
+        assert.match(sentUserMessages[0], /agent: "worker"/);
+        if (task) {
+          assert.doesNotMatch(sentUserMessages[0], /autoExit:/);
+          assert.match(sentUserMessages[0], /Review the implementation/);
+        } else {
+          assert.match(sentUserMessages[0], /autoExit: false/);
+          assert.match(sentUserMessages[0], /Wait for instructions/);
+        }
+      });
+    });
+  }
+
   it("/iterate always emits a full-context fork tool call", () => {
     const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
 
@@ -2030,6 +2136,7 @@ describe("commands", () => {
 
     assert.equal(sentUserMessages.length, 1);
     assert.match(sentUserMessages[0], /fork: true/);
+    assert.match(sentUserMessages[0], /autoExit: false/);
     assert.match(sentUserMessages[0], /interactive: true/);
     assert.match(sentUserMessages[0], /name: "Iterate"/);
   });
@@ -2208,6 +2315,32 @@ describe("tool registration", () => {
     const output = rendered.render(80).join("\n");
 
     assert.match(output, /\(unnamed\)/);
+  });
+
+  it("limits auto-exit notices to Pi-backed sessions with a known policy", () => {
+    const testApi = (subagentsModule as any).__test__;
+    assert.match(testApi.formatAutoExitNotice("pi", true), /Auto-exit is enabled/);
+    assert.match(testApi.formatAutoExitNotice("pi", false), /Persistent session/);
+    for (const cli of ["claude", "opencode", "codex", "grok", "custom", undefined]) {
+      for (const autoExit of [true, false, undefined]) {
+        assert.equal(testApi.formatAutoExitNotice(cli, autoExit), "");
+      }
+    }
+    assert.equal(testApi.formatAutoExitNotice("pi", undefined), "");
+  });
+
+  it("registers explicit auto-exit control and lifecycle guidance for delegated tasks", () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    for (const name of ["subagent", "subagent_resume"]) {
+      const tool = registeredTools.find((entry) => entry.name === name);
+      assert.ok(tool, `expected ${name} to be registered`);
+      assert.equal(tool.parameters.properties.autoExit.type, "boolean");
+      assert.match(tool.parameters.properties.autoExit.description, /persistent/i);
+      assert.match(tool.promptGuidelines.join("\n"), /autoExit: true.*delegated tasks/);
+    }
+    const spawn = registeredTools.find((entry) => entry.name === "subagent");
+    assert.match(spawn.parameters.properties.interactive.description, /does not.*auto-exit/i);
   });
 
   it("registers subagent_resume with an autoExit override", () => {

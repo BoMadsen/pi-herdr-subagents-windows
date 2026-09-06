@@ -128,9 +128,8 @@ export class PiHarnessDriver implements HarnessDriver {
     if (params.agent) {
       environment.PI_SUBAGENT_AGENT = params.agent;
     }
-    if (effectiveAutoExit) {
-      environment.PI_SUBAGENT_AUTO_EXIT = "1";
-    }
+    // Always set both states so a persistent launch cannot inherit auto-exit.
+    environment.PI_SUBAGENT_AUTO_EXIT = effectiveAutoExit ? "1" : "0";
     environment.PI_SUBAGENT_SESSION = subagentSessionFile;
     environment.PI_SUBAGENT_ID = params.id;
     const activityFile = join(artifactDir, `subagent-activity-${params.id}.json`);

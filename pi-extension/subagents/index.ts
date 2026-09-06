@@ -103,6 +103,9 @@ const RUNTIME_KEY = Symbol.for("pi-subagents/runtime");
   }
 }
 
+const AUTO_EXIT_GUIDELINE =
+  "Use autoExit: true for delegated tasks, including when the user may inspect the pane or send follow-up input. Use autoExit: false only for explicitly requested persistent interactive sessions. The interactive flag controls status notifications, not auto-exit.";
+
 function buildSubagentRoutingGuidelines(
   modelCatalog?: string,
   agentCatalog?: string,
@@ -111,6 +114,7 @@ function buildSubagentRoutingGuidelines(
     "Choose the named agent whose description most closely matches the task; do not use one agent as a generic default.",
     "Omit model and thinking when invoking a named agent so its configured defaults apply. Passing either field is an explicit one-off override and takes precedence over agent frontmatter.",
     "For a bare spawn, omit model and thinking to inherit the parent runtime.",
+    AUTO_EXIT_GUIDELINE,
     "When an intentional runtime override is necessary, prefer changing thinking before changing models: minimal/low for bounded mechanical work, medium for ordinary implementation or review, and high+ for architecture, concurrency, security, or hard diagnosis.",
     "When overriding a subagent model, use an exact authenticated provider/model-id from the live catalog below. Do not invent aliases or fuzzy names.",
     agentCatalog ?? "Available named subagent catalog becomes available after session start.",
@@ -165,10 +169,16 @@ const SubagentParams = Type.Object({
         "Force the full-context fork mode for this spawn. The sub-agent inherits the current session conversation, overriding any agent frontmatter session-mode.",
     }),
   ),
+  autoExit: Type.Optional(
+    Type.Boolean({
+      description:
+        "For Pi-backed subagents, close the session and report its result after the final settled response. Defaults to the agent's auto-exit frontmatter, otherwise true. Set false only for explicitly requested persistent interactive sessions, not merely to allow inspection or follow-up input.",
+    }),
+  ),
   interactive: Type.Optional(
     Type.Boolean({
       description:
-        "Mark the subagent as interactive (long-running, user drives the conversation in its own pane). When true, the main session is not woken by status transitions (stalled/recovered) for this subagent. If omitted, falls back to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit` (agents that auto-exit are autonomous and get stall pings; agents that don't are interactive and stay quiet).",
+        "Suppress parent stall/recovery notifications for a user-driven session. This does not disable auto-exit or completion delivery. Defaults to the agent's interactive frontmatter, otherwise the inverse of the resolved autoExit setting.",
     }),
   ),
   resumeSessionId: Type.Optional(
@@ -428,34 +438,15 @@ function resolveLaunchBehavior(
   };
 }
 
-/**
- * Decide whether a subagent is interactive (user-driven, long-running).
- *
- * Resolution order:
- *   1. Explicit `interactive` tool parameter wins.
- *   2. Explicit `interactive` frontmatter field on the agent.
- *   3. Default: the inverse of `auto-exit`. Agents that auto-exit are
- *      autonomous (scout, worker, reviewer) and the parent session should be
- *      woken on stall/recovery transitions. Agents that don't auto-exit are
- *      driven by the user in their own pane (planner, iterate/fork) and
- *      stall pings are noise.
- *
- * When no agent defs exist at all (bare `subagent({ name, task })` call,
- * typical for `/iterate` with `fork: true`), `autoExit` is undefined and the
- * subagent is treated as interactive — matching the intent of iterate.
- */
+/** Task agents auto-exit unless the caller or definition explicitly opts out. */
 function resolveEffectiveAutoExit(
   params: Static<typeof SubagentParams>,
   agentDefs: AgentDefaults | null,
 ): boolean {
-  // Named agents preserve their declared behavior. Bare tool calls are
-  // autonomous by default, including full-context forks: `fork` controls
-  // context inheritance, not whether the child should remain open. Interactive
-  // flows such as /iterate opt out explicitly with `interactive: true`.
-  if (agentDefs) return agentDefs.autoExit ?? false;
-  return params.interactive !== true;
+  return params.autoExit ?? agentDefs?.autoExit ?? true;
 }
 
+/** Notification preferences are independent of whether the session closes. */
 function resolveEffectiveInteractive(
   params: Static<typeof SubagentParams>,
   agentDefs: AgentDefaults | null,
@@ -585,6 +576,8 @@ interface RunningSubagent {
     error?: string;
   };
   abortController?: AbortController;
+  /** Pi-only; also absent on runs preserved from an older extension across /reload. */
+  autoExit?: boolean;
   cli?: string;
   sentinelFile?: string;
   /**
@@ -1065,6 +1058,13 @@ function resolveResumeLaunchBehavior(params: { autoExit?: boolean }): { autoExit
   return { autoExit, interactive: !autoExit };
 }
 
+function formatAutoExitNotice(cli: string | undefined, autoExit: boolean | undefined): string {
+  if (cli !== "pi" || autoExit === undefined) return "";
+  return autoExit
+    ? "Auto-exit is enabled: it will close and report back after its final settled response. "
+    : "Persistent session: it stays open between turns; completion requires subagent_done, caller_ping, or exiting Pi. ";
+}
+
 export const __test__ = {
   borderLine,
   getShellReadyDelayMs,
@@ -1085,6 +1085,7 @@ export const __test__ = {
   handleSubagentInterrupt,
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
+  formatAutoExitNotice,
   runningSubagents,
   formatElapsed,
 };
@@ -1261,6 +1262,7 @@ async function launchSubagent(
     launchScriptFile,
     cli: built.cli,
     sentinelFile: built.sentinelFile,
+    autoExit: built.cli === "pi" ? effectiveAutoExit : undefined,
     interactive: effectiveInteractive,
     runtimePlan,
     activityFile: driver.hasActivitySnapshots ? activityFile : undefined,
@@ -1650,6 +1652,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               type: "text",
               text:
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                formatAutoExitNotice(running.cli, running.autoExit) +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -1665,6 +1668,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             model: running.runtimePlan?.model,
             thinking: running.runtimePlan?.thinking,
             runtimePlan: running.runtimePlan,
+            autoExit: running.autoExit,
+            interactive: running.interactive,
             status: "started",
           },
         };
@@ -1856,6 +1861,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT poll for status. All of that is wasted work — the harness handles delivery for you. " +
         "DO NOT fabricate or assume results. After resuming, either end your turn or work on other independent tasks; the harness will wake you when the result is ready. " +
         "Use when a sub-agent was cancelled or needs follow-up work.",
+      promptGuidelines: [AUTO_EXIT_GUIDELINE],
       parameters: Type.Object({
         sessionPath: Type.String({ description: "Path to the session .jsonl file to resume" }),
         name: Type.Optional(
@@ -1869,7 +1875,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         autoExit: Type.Optional(
           Type.Boolean({
             description:
-              "Whether the resumed session should automatically exit after completing its response. Defaults to true for autonomous follow-up work; set false for interactive resumed sessions.",
+              "Whether the resumed Pi session should close and report back after its final settled response. Defaults to true. Set false only for explicitly requested persistent interactive sessions, not merely to allow inspection or follow-up input.",
           }),
         ),
       }),
@@ -1967,12 +1973,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           PI_SUBAGENT_SESSION: params.sessionPath,
           PI_SUBAGENT_ID: id,
           PI_SUBAGENT_ACTIVITY_FILE: activityFile,
+          PI_SUBAGENT_AUTO_EXIT: autoExit ? "1" : "0",
         };
         if (process.env.PI_CODING_AGENT_DIR) {
           resumeEnvironment.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
-        }
-        if (autoExit) {
-          resumeEnvironment.PI_SUBAGENT_AUTO_EXIT = "1";
         }
 
         const command = commandShell.withCompletionSentinel(
@@ -2009,6 +2013,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           sessionFile: params.sessionPath,
           launchScriptFile,
           activityFile,
+          autoExit,
           interactive,
           runtimePlan: undefined,
           lifecycle: createLifecycle(startTime),
@@ -2107,12 +2112,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           });
 
         return {
-          content: [{ type: "text", text: `Session "${name}" resumed.` }],
+          content: [{
+            type: "text",
+            text: (`Session "${name}" resumed. ` + formatAutoExitNotice("pi", autoExit)).trimEnd(),
+          }],
           details: {
             id,
             name,
             sessionPath: params.sessionPath,
             launchScriptFile,
+            autoExit,
+            interactive,
             status: "started",
           },
         };
@@ -2125,15 +2135,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     handler: async (args, _ctx) => {
       const task = args.trim() || "";
       const toolCall = task
-        ? `Use subagent to fork an interactive session. fork: true, interactive: true, name: "Iterate", task: ${JSON.stringify(task)}`
-        : `Use subagent to fork an interactive session. fork: true, interactive: true, name: "Iterate", task: "The user wants to do some hands-on work. Help them with whatever they need."`;
+        ? `Use subagent to fork a persistent interactive session. fork: true, autoExit: false, interactive: true, name: "Iterate", task: ${JSON.stringify(task)}`
+        : `Use subagent to fork a persistent interactive session. fork: true, autoExit: false, interactive: true, name: "Iterate", task: "The user wants to do some hands-on work. Help them with whatever they need."`;
       pi.sendUserMessage(toolCall);
     },
   });
 
   // /subagent command — spawn a subagent by name
   if (shouldRegister("subagent")) pi.registerCommand("subagent", {
-    description: "Spawn a subagent: /subagent <agent> <task>",
+    description: "Spawn a subagent: /subagent <agent> [task]",
     handler: async (args, ctx) => {
       const trimmed = args.trim();
       if (!trimmed) {
@@ -2156,7 +2166,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
       const taskText = task || `You are the ${agentName} agent. Wait for instructions.`;
       const displayName = agentName[0].toUpperCase() + agentName.slice(1);
-      const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", task: ${JSON.stringify(taskText)}`;
+      const lifecycleArgs = task ? "" : "autoExit: false, ";
+      const toolCall = `Use subagent with agent: "${agentName}", name: "${displayName}", ${lifecycleArgs}task: ${JSON.stringify(taskText)}`;
       pi.sendUserMessage(toolCall);
     },
   });
