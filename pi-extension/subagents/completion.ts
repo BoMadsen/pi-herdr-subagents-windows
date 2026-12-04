@@ -15,11 +15,13 @@ interface PiChildWatch {
 
 const ABORT_MESSAGE = "Aborted while waiting for subagent to finish";
 const PANE_DISAPPEARED = "Subagent pane disappeared before completion evidence was recorded.";
+const PROGRAM_ENDED = "Subagent program ended before completion evidence was recorded.";
 const TERMINAL_SENTINEL = /__SUBAGENT_DONE_(\d+)__/;
 
 export interface CompletionResult {
   reason: "done" | "ping" | "sentinel" | "error";
   exitCode: number;
+  keepOpen?: boolean;
   ping?: { name: string; message: string };
   errorMessage?: string;
 }
@@ -45,6 +47,7 @@ export interface CompletionOptions {
 export function interpretExitSidecar(data: unknown): CompletionResult {
   const payload = data as {
     type?: unknown;
+    keepOpen?: unknown;
     name?: unknown;
     message?: unknown;
     errorMessage?: unknown;
@@ -66,10 +69,19 @@ export function interpretExitSidecar(data: unknown): CompletionResult {
       typeof payload.errorMessage === "string" && payload.errorMessage.trim()
         ? payload.errorMessage
         : "Subagent exited with stopReason=error (no errorMessage in sidecar).";
-    return { reason: "error", exitCode: 1, errorMessage };
+    return {
+      reason: "error", exitCode: 1, errorMessage,
+      ...(typeof payload.keepOpen === "boolean" ? { keepOpen: payload.keepOpen } : {}),
+    };
   }
 
-  if (payload?.type === "done") return { reason: "done", exitCode: 0 };
+  if (payload?.type === "done") {
+    return {
+      reason: "done",
+      exitCode: 0,
+      ...(typeof payload.keepOpen === "boolean" ? { keepOpen: payload.keepOpen } : {}),
+    };
+  }
 
   return {
     reason: "error",
@@ -122,6 +134,10 @@ async function waitForDisappearanceArtifacts(
     await abortableDelay(Math.min(25, remaining), signal);
     const result = completionArtifact(options);
     if (result) return result;
+    try {
+      const exitCode = terminalExitCode(await options.readTerminalTail());
+      if (exitCode !== null) return { reason: "sentinel", exitCode };
+    } catch {}
   }
   return null;
 }
@@ -173,15 +189,13 @@ async function waitForEvidence(
       if (signal.aborted) throw new Error(ABORT_MESSAGE);
       const observedAt = Date.now();
       options.onPaneInspection?.(inspection, observedAt);
-      if (inspection.kind === "missing") {
-        // Pane closure and atomic artifact publication are separate operations.
-        // Allow a short bounded grace window before declaring evidence lost.
+      if (inspection.kind === "missing" || (inspection.kind === "present" && inspection.ended)) {
         const racedCompletion = await waitForDisappearanceArtifacts(signal, options);
         if (racedCompletion) return racedCompletion;
         return {
           reason: "error",
           exitCode: 1,
-          errorMessage: PANE_DISAPPEARED,
+          errorMessage: inspection.kind === "missing" ? PANE_DISAPPEARED : PROGRAM_ENDED,
         };
       }
     }
@@ -273,7 +287,7 @@ export async function waitForCompletion(signal: AbortSignal, options: Completion
     if (result.reason === "sentinel" && lastSequence === undefined && !readSubagentActivityFile(child.activityFile, child.id).ok) {
       return diagnostics(`Pi exited with code ${result.exitCode} before acknowledging startup.`, result.exitCode || 1);
     }
-    if (result.reason === "error" && result.errorMessage === PANE_DISAPPEARED) {
+    if (result.reason === "error" && (result.errorMessage === PANE_DISAPPEARED || result.errorMessage === PROGRAM_ENDED)) {
       return diagnostics(result.errorMessage);
     }
     return result;

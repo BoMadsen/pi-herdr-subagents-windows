@@ -1,6 +1,7 @@
 import type { ResolvedRuntimePlan, ThinkingLevel } from "../runtime-routing.ts";
 import type { CompletionResult } from "../completion.ts";
 import type { CommandShell } from "../terminal.ts";
+import type { PiToolPolicy } from "../tool-policy.ts";
 
 export interface SubagentLaunchParams {
   id: string;
@@ -39,7 +40,6 @@ export interface SubagentLaunchContext {
   effectiveModel?: string;
   effectiveThinking?: ThinkingLevel;
   parentThinking: ThinkingLevel;
-  surface: string;
   artifactDir: string;
   sessionDir: string;
   subagentSessionFile: string;
@@ -63,6 +63,7 @@ export interface SubagentLaunchContext {
 export interface BuiltHarnessCommand {
   /** The full shell command line to run in the pane (including cd and sentinel trailer) */
   command: string;
+  piToolPolicy?: PiToolPolicy;
   sentinelFile?: string;
   sessionFile?: string;
   launchScriptPreamble?: string[];

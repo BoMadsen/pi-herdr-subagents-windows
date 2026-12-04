@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { createCommandShell } from "./subagents/terminal.ts";
+import { createCommandShell, getTerminalBackend } from "./subagents/terminal.ts";
 
 const exec = promisify(execFile);
 const ENTRY = "herdr_task_pane";
@@ -51,7 +51,7 @@ async function cli(args: string[], signal?: AbortSignal, timeout = 10000) {
 }
 
 export default function taskPaneExtension(pi: ExtensionAPI) {
-  if (process.env.HERDR_ENV !== "1") return;
+  if (process.env.HERDR_ENV !== "1" || getTerminalBackend().kind !== "herdr-tui") return;
   pi.on("session_start", (_ev, ctx) => {
     const events = ctx.sessionManager.getEntries().flatMap(e => e.type === "custom" && e.customType === ENTRY && e.data ? [e.data as Event] : []);
     const pending = outstanding(events, ctx.sessionManager.getSessionId());

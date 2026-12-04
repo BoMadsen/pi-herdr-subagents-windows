@@ -2,6 +2,13 @@
   "status": {
     "enabled": true
   },
+  "environment": {
+    "allowOutsideHerdr": false
+  },
+  "behavior": {
+    "closeOnDone": true,
+    "separateChildSessions": false
+  },
   "models": {
     "agents": {}
   }

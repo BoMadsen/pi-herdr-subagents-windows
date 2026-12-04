@@ -1,5 +1,6 @@
 import { execFile, execSync, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { getEnvironmentConfig } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,8 +37,18 @@ function hasCommand(command: string): boolean {
   return available;
 }
 
+let serverAvailable = false;
+
+function herdrServerReachable(): boolean {
+  if (!serverAvailable) serverAvailable = listHerdrWorkspaces() !== null;
+  return serverAvailable;
+}
+
 export function isHerdrAvailable(): boolean {
-  return process.env.HERDR_ENV === "1" && hasCommand("herdr");
+  if (!hasCommand("herdr")) return false;
+  if (process.env.HERDR_ENV === "1") return true;
+  if (!getEnvironmentConfig().allowOutsideHerdr) return false;
+  return herdrServerReachable();
 }
 
 function parseHerdrJson(value: string): unknown {
@@ -76,42 +87,62 @@ async function herdrExecAsync(args: string[]): Promise<string> {
   return stdout;
 }
 
-function getHerdrParentPaneId(): string {
-  const paneId = process.env.HERDR_PANE_ID;
-  if (!paneId) {
-    throw new Error("HERDR_PANE_ID not set");
-  }
-  return paneId;
+type PaneIdentity = {
+  pane_id?: string;
+  tab_id?: string;
+  workspace_id?: string;
+};
+
+function parseCurrentPane(output: string): PaneIdentity {
+  const parsed = parseHerdrJson(output) as { result?: { pane?: Record<string, unknown> } } | null;
+  const pane = parsed?.result?.pane;
+  return {
+    pane_id: typeof pane?.pane_id === "string" ? pane.pane_id : undefined,
+    tab_id: typeof pane?.tab_id === "string" ? pane.tab_id : undefined,
+    workspace_id: typeof pane?.workspace_id === "string" ? pane.workspace_id : undefined,
+  };
 }
 
-function getHerdrCurrentPaneInfo(): {
-  pane_id: string;
-  tab_id: string;
-  workspace_id: string;
-} {
-  const paneId = process.env.HERDR_PANE_ID;
-  const tabId = process.env.HERDR_TAB_ID;
-  const workspaceId = process.env.HERDR_WORKSPACE_ID;
+function parseFirstWorkspaceId(output: string): string | null {
+  const parsed = parseHerdrJson(output) as {
+    result?: { workspaces?: unknown };
+    workspaces?: unknown;
+  } | null;
+  const workspaces = parsed?.result?.workspaces ?? parsed?.workspaces;
+  if (!Array.isArray(workspaces)) return null;
+  const first = workspaces[0];
+  if (first == null || typeof first !== "object") return null;
+  const id = (first as { workspace_id?: unknown }).workspace_id;
+  return typeof id === "string" && id ? id : null;
+}
 
-  // Fall back to `herdr pane current` if any identity env var is missing —
-  // older herdr versions may not set all three.
-  if (!paneId || !tabId || !workspaceId) {
-    const output = herdrExec(["pane", "current"]);
-    const parsed = parseHerdrJson(output);
-    const pane = (parsed as { result?: { pane?: unknown } } | null)?.result?.pane as
-      | { pane_id?: string; tab_id?: string; workspace_id?: string }
-      | undefined;
-    if (!pane?.pane_id || !pane?.tab_id || !pane?.workspace_id) {
-      throw new Error(`Unexpected herdr pane current output: ${output.trim() || "(empty)"}`);
-    }
-    return {
-      pane_id: pane.pane_id,
-      tab_id: pane.tab_id,
-      workspace_id: pane.workspace_id,
-    };
+function readCurrentPane(): PaneIdentity {
+  try {
+    return parseCurrentPane(herdrExec(["pane", "current"]));
+  } catch {
+    return {};
   }
+}
 
-  return { pane_id: paneId, tab_id: tabId, workspace_id: workspaceId };
+function listHerdrWorkspaces(): string | null {
+  try {
+    return herdrExec(["workspace", "list"]);
+  } catch {
+    return null;
+  }
+}
+
+export function getHerdrParentPaneId(): string | null {
+  return process.env.HERDR_PANE_ID || readCurrentPane().pane_id || null;
+}
+
+function resolveHerdrWorkspaceId(): string {
+  const workspaceId = process.env.HERDR_WORKSPACE_ID || readCurrentPane().workspace_id;
+  if (workspaceId) return workspaceId;
+  const output = listHerdrWorkspaces();
+  const fallback = output === null ? null : parseFirstWorkspaceId(output);
+  if (fallback) return fallback;
+  throw new Error("Cannot resolve a herdr workspace from HERDR_WORKSPACE_ID, pane current, or workspace list.");
 }
 
 function buildTabCreateArgs(name: string, cwd: string, workspaceId: string): string[] {
@@ -128,13 +159,20 @@ function buildTabCreateArgs(name: string, cwd: string, workspaceId: string): str
   ];
 }
 
-export function createHerdrSurface(name: string): string {
-  // Create a new tab per subagent so parallel spawns each get a full tab
-  // instead of ever-narrower splits of the parent pane. Target the current
-  // workspace explicitly because Herdr's implicit default may be another space.
-  const { workspace_id: workspaceId } = getHerdrCurrentPaneInfo();
-  const output = herdrExec(buildTabCreateArgs(name, process.cwd(), workspaceId));
+type CaptureIdentity = (paneId: string, terminalId: string) => void;
+
+function captureIdentity(output: string, key: "pane" | "root_pane", paneId: string, capture?: CaptureIdentity) {
+  if (!capture) return;
+  const terminalId = JSON.parse(output)?.result?.[key]?.terminal_id;
+  if (typeof terminalId !== "string" || !terminalId) throw new Error(`Unknown terminal identity for new pane ${paneId}; refusing to dispatch or close it`);
+  capture(paneId, terminalId);
+}
+
+export function createHerdrSurface(name: string, cwd = process.cwd(), capture?: CaptureIdentity): string {
+  const workspaceId = resolveHerdrWorkspaceId();
+  const output = herdrExec(buildTabCreateArgs(name, cwd, workspaceId));
   const paneId = extractHerdrRootPaneId(output, "tab create");
+  captureIdentity(output, "root_pane", paneId, capture);
   try {
     herdrExec(["pane", "rename", paneId, name]);
   } catch {
@@ -143,12 +181,12 @@ export function createHerdrSurface(name: string): string {
   return paneId;
 }
 
-export function createHerdrSurfaceSplit(
-  name: string,
+function buildPaneSplitArgs(
+  parentPaneId: string,
   direction: "right" | "down",
-): string {
-  const parentPaneId = getHerdrParentPaneId();
-  const output = herdrExec([
+  cwd: string,
+): string[] {
+  return [
     "pane",
     "split",
     parentPaneId,
@@ -156,9 +194,20 @@ export function createHerdrSurfaceSplit(
     direction,
     "--no-focus",
     "--cwd",
-    process.cwd(),
-  ]);
+    cwd,
+  ];
+}
+
+export function createHerdrSurfaceSplit(
+  name: string,
+  direction: "right" | "down",
+  parentPaneId: string,
+  cwd = process.cwd(),
+  capture?: CaptureIdentity,
+): string {
+  const output = herdrExec(buildPaneSplitArgs(parentPaneId, direction, cwd));
   const paneId = extractHerdrPaneId(output, "pane split");
+  captureIdentity(output, "pane", paneId, capture);
   try {
     herdrExec(["pane", "rename", paneId, name]);
   } catch {
@@ -269,17 +318,29 @@ export function closeOwnedSurface(surface: string, expected: string, lookup = te
   close(surface);
 }
 
+function isPaneMissingError(error: any): boolean {
+  return parsePaneGetError(error).kind === "missing";
+}
+
 export function closeHerdrSurface(surface: string): void {
-  herdrExec(["pane", "close", surface]);
+  try {
+    herdrExec(["pane", "close", surface]);
+  } catch (error: any) {
+    // Closing a pane is cleanup. If the pane already disappeared (for example,
+    // after an interrupt or manual close), the desired end state is satisfied.
+    if (isPaneMissingError(error)) return;
+    throw error;
+  }
 }
 
 export function renameHerdrTab(title: string): void {
-  const { tab_id: tabId } = getHerdrCurrentPaneInfo();
+  const tabId = process.env.HERDR_TAB_ID || readCurrentPane().tab_id;
+  if (!tabId) throw new Error("Cannot rename herdr tab: no current tab is available.");
   herdrExec(["tab", "rename", tabId, title]);
 }
 
 export function renameHerdrWorkspace(title: string): void {
-  const { workspace_id: workspaceId } = getHerdrCurrentPaneInfo();
+  const workspaceId = resolveHerdrWorkspaceId();
   herdrExec(["workspace", "rename", workspaceId, title]);
 }
 
@@ -316,10 +377,12 @@ export function reportHerdrPaneTask(
 
 export const __herdrTest__ = {
   buildTabCreateArgs,
+  buildPaneSplitArgs,
   buildPaneReportTaskArgs,
   parseHerdrJson,
   extractHerdrPaneId,
   extractHerdrRootPaneId,
   parsePaneGetOutput,
   parsePaneGetError,
+  isPaneMissingError,
 };

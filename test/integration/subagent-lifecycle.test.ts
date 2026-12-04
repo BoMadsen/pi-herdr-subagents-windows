@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspectHerdrPane } from "../../pi-extension/subagents/herdr.ts";
 import { getCommandShell } from "../../pi-extension/subagents/terminal.ts";
 import {
   getAvailableBackends,
@@ -96,10 +97,13 @@ for (const backend of backends) {
 
       // Child output alone is insufficient: the parent can still record a startup failure.
       const log = await waitForFile(parentFile, PI_TIMEOUT, /^\{[^\n]*"customType":"subagent_result"/m);
-      const receipt = log.trim().split("\n").map(line => JSON.parse(line)).find(entry =>
+      const receipts = log.trim().split("\n").map(line => JSON.parse(line)).filter(entry =>
         entry.type === "custom_message" && entry.customType === "subagent_result" && entry.details?.name === `Echo-${id}`);
-      assert.ok(receipt, "Missing result in parent session");
+      assert.equal(receipts.length, 1, "Expected exactly one completion in the parent session");
+      const [receipt] = receipts;
       assert.equal(receipt.details.exitCode, 0, receipt.content);
+      assert.ok(receipt.details.surface, "Result must identify its pane");
+      assert.equal((await inspectHerdrPane(receipt.details.surface)).kind, "missing", "Completed child pane must be closed");
       const screen = receipt.content as string;
 
       // Verify: session file was created (shown in steer result)
@@ -115,6 +119,28 @@ for (const backend of backends) {
         assert.equal(header.type, "session", "First entry should be session header");
         assert.ok(header.id, "Session header should have an id");
       }
+    });
+
+    it("delivers an explicit keep-open result without closing the child's pane", async () => {
+      const id = uniqueId();
+      const parentFile = join(env.dir, `keep-parent-${id}.jsonl`);
+      const parent = createTrackedSurface(env, `keep-parent-${id}`);
+      await sleep(1000);
+      startPi(parent, env.dir, [
+        `Call subagent exactly once with name "Keep-${id}", agent "test-echo", autoExit false,`,
+        `and task "Call subagent_done with close: false now. Do not exit the session manually."`,
+        `When the result arrives, just acknowledge it. Do not send further commands or close the pane.`,
+      ].join("\n"), { extraArgs: `--session ${getCommandShell().quote(parentFile)}` });
+      const log = await waitForFile(parentFile, PI_TIMEOUT, /^\{[^\n]*"customType":"subagent_result"/m);
+      const receipts = log.trim().split("\n").map(line => JSON.parse(line)).filter(e =>
+        e.type === "custom_message" && e.customType === "subagent_result" && e.details?.name === `Keep-${id}`);
+      assert.equal(receipts.length, 1);
+      const [result] = receipts;
+      assert.equal(result.details.exitCode, 0, result.content);
+      assert.ok(result.details.surface);
+      assert.match(result.content, /open/i);
+      assert.equal((await inspectHerdrPane(result.details.surface)).kind, "present");
+      // The fixture owns the entire isolated workspace, including this intentionally retained pane.
     });
 
     // ── In-progress activity snapshots ──

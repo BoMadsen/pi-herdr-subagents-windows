@@ -1,7 +1,7 @@
 {
   "name": "pi-herdr-subagents",
-  "version": "0.2.0",
-  "description": "Interactive subagents for pi running in herdr",
+  "version": "0.6.0",
+  "description": "Async subagents for pi in herdr-tui and herdr-core",
   "keywords": [
     "pi-package"
   ],
@@ -13,14 +13,15 @@
   },
   "type": "module",
   "scripts": {
-    "lint": "oxlint pi-extension test",
+    "lint": "oxlint pi-extension test scripts",
     "test": "node --test test/test.ts test/*.test.ts",
+    "test:system": "node scripts/check-backends.ts",
     "test:integration": "node --test --test-concurrency=1 test/integration/*.test.ts"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-ai": "~1.3.0",
+    "@earendil-works/pi-coding-agent": "~1.3.0",
+    "@earendil-works/pi-tui": "~1.3.0",
     "@sinclair/typebox": "*"
   },
   "pi": {
@@ -30,9 +31,9 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^0.80.6",
-    "@earendil-works/pi-coding-agent": "^0.80.6",
-    "@earendil-works/pi-tui": "^0.80.6",
+    "@earendil-works/pi-ai": "~1.3.0",
+    "@earendil-works/pi-coding-agent": "~1.3.0",
+    "@earendil-works/pi-tui": "~1.3.0",
     "@sinclair/typebox": "^0.34.52",
     "oxlint": "^1.73.0"
   }

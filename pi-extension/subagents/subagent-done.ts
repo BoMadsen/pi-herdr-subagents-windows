@@ -7,6 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { publishExitRecord } from "./exit-record.ts";
+import { getBehaviorConfig } from "./config.ts";
 import { createSubagentActivityRecorder } from "./activity.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
@@ -17,24 +18,16 @@ export function shouldAutoExitOnAgentEnd(
   _userTookOver: boolean,
   messages: any[] | undefined,
 ): boolean {
-  // Manual input should not strand an auto-exit subagent. If the latest agent
-  // turn completed normally, close the session. Escape/abort still leaves it
-  // open for inspection or another prompt.
-  //
-  // stopReason: "error" (e.g. exhausted retries on a provider overload) also
-  // returns true — we want to shut down so the parent is woken up — but we
-  // pair this with findLatestAssistantError() so the parent learns it was an
-  // error, not a clean completion.
   if (messages) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
       if (msg?.role === "assistant") {
-        return msg.stopReason !== "aborted";
+        return msg.stopReason === "stop" || msg.stopReason === "error";
       }
     }
   }
 
-  return true;
+  return false;
 }
 
 export interface SubagentErrorInfo {
@@ -151,6 +144,7 @@ export default function (pi: ExtensionAPI) {
   let userTookOver = false;
   let agentStarted = false;
   let latestAgentMessages: any[] | undefined;
+  let completionDelivered = false;
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
@@ -191,22 +185,26 @@ export default function (pi: ExtensionAPI) {
     const shouldExit = autoExit
       && shouldAutoExitOnAgentEnd(userTookOver, latestAgentMessages);
 
-    if (shouldExit) {
+    if (shouldExit && !completionDelivered) {
+      const keepOpen = !getBehaviorConfig().closeOnDone;
       // Surface stopReason: "error" turns (auto-retry exhausted, provider
       // overload, etc.) to the parent via the .exit sidecar so the watcher
       // can report a clear failure with the underlying error message.
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       if (sessionFile) {
         try {
-          publishExitRecord(sessionFile, buildCompletionSidecar(latestAgentMessages));
+          publishExitRecord(sessionFile, {
+            ...buildCompletionSidecar(latestAgentMessages), ...(keepOpen ? { keepOpen: true } : {}),
+          });
         } catch {
           // Best effort — the watcher can still detect the terminal sentinel
-          // after shutdown if the completion sidecar cannot be written.
+          // or the pane status if the completion sidecar cannot be written.
         }
       }
 
+      completionDelivered = true;
       recorder.agentEndDone();
-      ctx.shutdown();
+      if (!keepOpen) ctx.shutdown();
       return;
     }
 
@@ -310,18 +308,26 @@ export default function (pi: ExtensionAPI) {
     label: "Subagent Done",
     description:
       "Call this tool when you have completed your task. " +
-      "It will close this session and return your results to the main session. " +
+      "It returns your results to the main session and optionally closes this session. " +
       "Your LAST assistant message before calling this becomes the summary returned to the caller.",
-    parameters: Type.Object({}),
-    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+    parameters: Type.Object({
+      close: Type.Optional(Type.Boolean({
+        description: "False leaves this session and its pane open for follow-up. True closes it. Omitting it uses behavior.closeOnDone.",
+      })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const keepOpen = !(params.close ?? getBehaviorConfig().closeOnDone);
       const sessionFile = process.env.PI_SUBAGENT_SESSION;
       recorder.subagentDone();
       if (sessionFile) {
-        publishExitRecord(sessionFile, { type: "done" });
+        publishExitRecord(sessionFile, { type: "done", ...(keepOpen ? { keepOpen: true } : {}) });
       }
-      ctx.shutdown();
+      completionDelivered = true;
+      if (!keepOpen) ctx.shutdown();
       return {
-        content: [{ type: "text", text: "Shutting down subagent session." }],
+        content: [{ type: "text", text: keepOpen
+          ? "Result delivered. This session and its pane stay open for follow-up."
+          : "Shutting down subagent session." }],
         details: {},
       };
     },

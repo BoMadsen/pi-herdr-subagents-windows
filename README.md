@@ -1,6 +1,6 @@
 # pi-herdr-subagents
 
-Async subagents for [pi](https://github.com/badlogic/pi-mono) running exclusively in [herdr](https://herdr.dev). Spawn, orchestrate, and manage sub-agent sessions in dedicated herdr tabs or panes. **Fully non-blocking** — the main agent keeps working while subagents run in the background.
+Async subagents for [pi](https://github.com/earendil-works/pi) in [herdr-tui](https://herdr.dev) and herdr-core. Subagents run in dedicated TUI tabs or panes, or independent core terminals. The parent keeps working while results arrive asynchronously.
 
 ## How It Works
 
@@ -30,7 +30,31 @@ npm test
 npm run lint
 ```
 
-Run the real end-to-end suite from inside herdr with an explicit test model:
+Run the dual-host system check with both CLIs installed and a reachable herdr-tui server. Set `PI_TEST_MODEL` to an authenticated `provider/model` from your Pi catalog. Provider extensions remain enabled.
+
+```bash
+PI_TEST_MODEL="your-provider/your-model" npm run test:system -- --evidence=/tmp/pi-dual-host-proof
+```
+
+To check one host or skip authenticated Pi calls:
+
+```bash
+PI_TEST_MODEL="your-provider/your-model" npm run test:system -- herdr-core --evidence=/tmp/pi-core-proof
+npm run test:system -- herdr-tui --transport-only --evidence=/tmp/pi-tui-transport
+```
+
+Add `--mixed-identities` to provision both an owned TUI workspace and an isolated core server for each host check. Each real parent and selection probe receives its own host identity plus a live terminal identity from the other host, outside its process ancestry. Both CLIs and a reachable TUI server are required in this mode, even when checking only one host.
+
+```bash
+npm run test:system -- --mixed-identities --transport-only --evidence=/tmp/pi-mixed-transport
+PI_TEST_MODEL="your-provider/your-model" npm run test:system -- --mixed-identities --evidence=/tmp/pi-mixed-pi
+```
+
+Use a fresh evidence directory for each run. `PI_TEST_MODEL` selects the model for both parent and child and is required for authenticated checks. Transport checks run without a model. `PI_TEST_TIMEOUT` sets each wait deadline in milliseconds, defaulting to `180000`.
+
+The system check first verifies automatic backend selection inside a real host terminal with `PI_SUBAGENT_BACKEND` unset. It saves `selection.json` with the selected kind and runtime identities. Mixed mode also records both live process records and the probe's ancestry. Real Pi parents likewise unset the override and save `parent-selection.json` before Pi starts. The system check uses the production launch, input, read, inspection, Escape, and cleanup operations. It then proves a real Pi parent tool call, the child's bash action, asynchronous completion steering, and the parent's acknowledgment. It resumes that child session, requests completion with the terminal kept open, and sends a follow-up that writes another marker. Core also checks that an ended program without completion evidence fails after the bounded artifact grace.
+
+TUI runs own an unfocused disposable workspace. Core runs use a fresh socket, an isolated `HC_SESSION`, and scratch XDG directories. The check stops its owned core server and removes scratch files after cleanup. Transcripts, markers, and ownership records remain in the evidence directory. The older integration suite remains TUI-only:
 
 ```bash
 # Bash / macOS / Linux
@@ -67,12 +91,30 @@ herdr
 pi
 ```
 
-herdr is the only supported terminal environment. The extension requires `HERDR_ENV=1` and the `herdr` CLI to be available.
+Alternatively, start Pi in herdr-core with `hc run pi`. Either `hc` or `herdr-core` must be on `PATH`.
 
-If your shell startup is slow and subagent commands sometimes get dropped before the prompt is ready, set `PI_SUBAGENT_SHELL_READY_DELAY_MS` to a higher value (defaults to `500`):
+The extension detects its host automatically and selects the backend once. `HC_TERMINAL_ID` alone selects herdr-core. `HERDR_ENV=1` alone selects herdr-tui. When both identities are inherited, it checks which live host process owns the Pi session and selects the nearest owner. This handles nested hosts and inherited variables independently of terminal focus.
+
+If process ownership cannot be resolved, `HC_TERMINAL_ID` takes precedence and selects herdr-core. Without either host marker, herdr-tui remains the default. `PI_SUBAGENT_BACKEND=herdr-core` or `PI_SUBAGENT_BACKEND=herdr-tui` is an optional manual override. It wins over automatic selection, and child launch scripts pin the selected backend.
+
+Plain-terminal orchestration requires `environment.allowOutsideHerdr=true` in `config.json`, even with an explicit backend override. The selected CLI and server must be reachable. See [Configuration](#configuration).
+
+Core starts the prepared script directly with `hc run --bg --no-notify --no-parent --outlive-parent`. Human names and tasks become labels. Core maps every layout request to an independent terminal that survives its launcher exiting. Use `hc attach <id>` to interact with it. Completion requires sidecar or sentinel evidence, including when core reports a finished record.
+
+For herdr-tui, if your shell startup is slow and subagent commands sometimes get dropped before the prompt is ready, set `PI_SUBAGENT_SHELL_READY_DELAY_MS` to a higher value (defaults to `500`):
 
 ```bash
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500
+```
+
+On herdr-tui, each subagent runs in its **own new tab** by default. If you'd rather keep them
+side-by-side with the orchestrator, set `PI_SUBAGENT_LAYOUT=split` (right-hand
+split) or `PI_SUBAGENT_LAYOUT=split:down` (split below). Unset, empty, or any
+other value keeps the default new-tab behavior:
+
+```bash
+export PI_SUBAGENT_LAYOUT=split        # right-hand split
+# export PI_SUBAGENT_LAYOUT=split:down # split below
 ```
 
 Subagent tabs and panes are created without stealing keyboard focus. Launch commands target child panes by explicit ID, so focus and command delivery are independent. Note: the `interactive` option controls parent status notifications, not terminal focus.
@@ -85,7 +127,7 @@ Subagent tabs and panes are created without stealing keyboard focus. Launch comm
 
 | Tool                 | Description                                                                                 |
 | -------------------- | ------------------------------------------------------------------------------------------- |
-| `subagent`           | Spawn a sub-agent in a dedicated herdr pane (async — returns immediately)             |
+| `subagent`           | Spawn a sub-agent in a dedicated terminal (async — returns immediately)             |
 | `subagent_interrupt` | Interrupt a running Pi-backed subagent's current turn                                       |
 | `subagents_list`     | List available agent definitions                                                            |
 | `subagent_resume`    | Resume a previous sub-agent session (async)                                                 |
@@ -122,6 +164,15 @@ Agents default to running with `pi`, but can run inside any supported harness CL
 | **Claude Code** | `claude` | bare model ID | Runs `claude --model <model>` with autonomous completion hook |
 | **Grok** | `grok` | bare model ID | Runs `grok --model <model> <task>` |
 | **Custom / Generic** | any CLI name | bare model ID | Supports custom `command:` template (e.g. `command: "aider --model {model} --message {task}"`) |
+
+Claude Code completion follows the resolved `auto-exit` setting. For autonomous
+runs, its Stop hook publishes the final response even when `--resume` loads prior
+user messages or additional input was sent during the task. Non-auto-exit runs
+remain open until the Claude CLI exits; `interactive` separately controls parent
+status notifications. The hook uses `last_assistant_message` when available and
+falls back to the last 4 MiB of transcript text on older Claude versions. Completion is published
+atomically, after saving the transcript pointer, so Pi cannot consume a partial
+result. A temporarily missing transcript does not block completion.
 
 ---
 
@@ -192,6 +243,13 @@ cp config.json.example config.json
   },
   "models": {
     "agents": {}
+  },
+  "environment": {
+    "allowOutsideHerdr": false
+  },
+  "behavior": {
+    "closeOnDone": true,
+    "separateChildSessions": false
   }
 }
 ```
@@ -211,6 +269,12 @@ The copyable example is model-neutral, so it works without requiring credentials
 ```
 
 `models.default` sets the model for subagents that do not specify a model. `models.agents` sets per-agent defaults, keyed by the agent name passed to `subagent({ agent: ... })`. Explicit `model` tool arguments take precedence, followed by agent frontmatter, per-agent config, the global default, and finally the parent model. Model values must be exact authenticated `provider/model-id` references.
+
+`environment.allowOutsideHerdr` permits orchestration outside the selected host and defaults to `false`. For TUI, the `herdr` CLI and `herdr workspace list` must respond. Tabs use the first workspace when the current pane cannot be resolved. Splits fall back to a new tab without a parent pane. For core, choose `PI_SUBAGENT_BACKEND=herdr-core`; the extension requires `hc` or `herdr-core` and a reachable core server. An override does not bypass this permission.
+
+`behavior.closeOnDone` sets the default for what happens to a subagent's pane after its result is delivered. `true` closes the pane as before. `false` leaves the pane and its pi session open so you can continue the conversation in place. A subagent can override the default per call with `subagent_done({ close: false })` or `subagent_done({ close: true })`. The parent is told the pane stayed open so it can send a follow-up there instead of calling `subagent_resume`.
+
+`behavior.separateChildSessions` defaults to `false`. Set it to `true` to save new Pi child sessions in `subagents/` inside the workspace's Pi session directory. This keeps standalone, lineage-only, and forked child sessions out of Pi's default resume picker. Existing session files stay where they are.
 
 `config.json` is gitignored so local overrides don't get committed.
 
@@ -238,7 +302,7 @@ Pi task sessions auto-close and report back after their final settled response, 
 
 | Parameter              | Type    | Default        | Description                                                                                       |
 | ---------------------- | ------- | -------------- | ------------------------------------------------------------------------------------------------- |
-| `name`                 | string  | required       | Display name (shown in widget and pane title)                                                     |
+| `name`                 | string  | required       | Display name for the widget and pane. Pi also saves the trimmed name in the session, with `subagent` as the fallback for blank names. |
 | `task`                 | string  | required       | Task prompt for the sub-agent                                                                     |
 | `agent`                | string  | —              | Load defaults from agent definition                                                               |
 | `fork`                 | boolean | `false`        | Force the full-context fork mode for this spawn, overriding any agent `session-mode` frontmatter  |
@@ -271,6 +335,18 @@ This is a turn-level interrupt, not a method for forcibly terminating a subagent
 
 ---
 
+## Keeping a subagent pane open after completion
+
+A subagent finishes by calling `subagent_done`, and the parent closes its pane after delivering the result. To keep the pane and its session alive for a follow-up question, pass `close: false`:
+
+```typescript
+subagent_done({ close: false });
+```
+
+The result is still delivered to the parent as a steer message. The pane stays open and idle, so the next message can continue the same conversation in place. The orchestrator sees that the pane stayed open and can send a follow-up there instead of starting a new tab with `subagent_resume`. Omitting `close` uses `behavior.closeOnDone` from `config.json`, which defaults to `true`.
+
+---
+
 ## caller_ping — Child-to-Parent Help Request
 
 The `caller_ping` tool lets a subagent request help from its parent agent. When called, the child session **exits** and the parent receives a notification with the help message. The parent can then **resume** the child session with a response using `subagent_resume`.
@@ -280,9 +356,13 @@ The `caller_ping` tool lets a subagent request help from its parent agent. When 
 
 **`subagent_resume` parameters:**
 - `sessionPath` (required): Path to the child session `.jsonl` file
-- `name` (optional): Display name for the resumed pane (defaults to `Resume`)
+- `name` (optional): Display name for the resumed pane (defaults to `Resume`). The saved session keeps its name.
 - `message` (optional): Follow-up prompt to send after resuming
 - `autoExit` (optional): Whether the resumed Pi session should close and report back after its final settled response. Defaults to `true`; use `false` only when a persistent interactive session is explicitly wanted, not merely because the user may inspect it or send input. With `false`, final text alone does not notify the parent: the child must call `subagent_done`/`caller_ping`, or the user must exit Pi.
+
+Resume any Pi child session by its reported `.jsonl` path, including forked sessions and sessions saved under `subagents/`. Pass the path to `subagent_resume` or open it manually with `pi --session "/path/to/child.jsonl"`. The display name is stored in the transcript and the file has a generated name.
+
+`subagent_resume` restores the Pi child's original `tools` allowlist and its `spawning` and `deny-tools` restrictions, even if you rename the pane or edit the agent definition. If an older session lacks a complete policy, start a new helper with the intended restrictions. Opening the transcript manually with `pi --session` does not apply the saved subagent policy.
 
 **Interaction flow:**
 1. Child calls `caller_ping({ message: "Not sure which schema to use" })`
@@ -407,6 +487,7 @@ Pi task agents default to automatic closing: tool `autoExit` overrides agent `au
 - `agent_end` alone is not terminal: retries and compaction may still continue the run. Provider errors are reported as failures after settlement.
 - Manual input does not disable auto-exit. Escape/abort still leaves the interrupted session open for inspection or another prompt.
 - Files and session history survive pane closure. Resume with a follow-up when needed.
+- Pi tool-use turns are not final. Claude-backed jobs signal completion through their Stop hook.
 
 For a deliberately persistent conversation, use `autoExit: false` on the tool call or this agent frontmatter:
 
@@ -550,15 +631,15 @@ Every sub-agent session displays a compact tools widget showing available and de
 
 ## Requirements
 
-- [pi](https://github.com/badlogic/pi-mono) — the coding agent
-- [herdr](https://herdr.dev) — the required terminal workspace
+- [pi](https://github.com/earendil-works/pi) 1.3.x, minimum 1.3.0. The extension is tested on this line only.
+- [herdr-tui](https://herdr.dev) with the `herdr` CLI, or herdr-core with `hc` or `herdr-core` on `PATH`.
 
 ```bash
 herdr
 pi
 ```
 
-Other multiplexers and terminal backends are not supported.
+Use `hc run pi` for herdr-core. Other terminal backends are not supported.
 
 ---
 

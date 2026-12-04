@@ -1,0 +1,2 @@
+# Git for Windows must leave scripts executable by Bash (including their shebang).
+*.sh text eol=lf

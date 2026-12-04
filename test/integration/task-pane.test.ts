@@ -4,8 +4,9 @@ import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import register from "../../pi-extension/task-pane.ts";
 import { inspectHerdrPane, isHerdrAvailable } from "../../pi-extension/subagents/herdr.ts";
+import { getTerminalBackend } from "../../pi-extension/subagents/terminal.ts";
 
-test("temporary command panes close on success, command failure and timeout", { skip: !isHerdrAvailable(), timeout: 60000 }, async () => {
+test("temporary command panes close on success, command failure and timeout", { skip: process.env.HERDR_ENV !== "1" || !isHerdrAvailable() || getTerminalBackend().kind !== "herdr-tui", timeout: 60000 }, async () => {
   const events: Array<{ pane: string; closed?: boolean }> = [];
   let tool: any;
   register({ on() {}, registerTool(t: unknown) { tool = t; }, appendEntry(_: string, e: typeof events[number]) { events.push(e); } } as unknown as ExtensionAPI);

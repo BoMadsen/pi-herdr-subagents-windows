@@ -46,6 +46,17 @@ export function buildPiPromptArgs(params: {
   ];
 }
 
+export function buildPiSessionArgs(
+  sessionPath: string,
+  subagentsDir: string,
+  toolAllowlist: string | null,
+  shellQuote: (s: string) => string,
+): string[] {
+  const parts = ["pi", "--session", shellQuote(sessionPath), "-e", shellQuote(join(subagentsDir, "subagent-done.ts"))];
+  if (toolAllowlist !== null) parts.push("--tools", shellQuote(toolAllowlist));
+  return parts;
+}
+
 export class PiHarnessDriver implements HarnessDriver {
   readonly id = "pi";
   readonly name = "Pi";
@@ -63,7 +74,6 @@ export class PiHarnessDriver implements HarnessDriver {
       runtimePlan,
       effectiveModel,
       effectiveThinking,
-      surface,
       artifactDir,
       subagentSessionFile,
       effectiveCwd,
@@ -81,11 +91,9 @@ export class PiHarnessDriver implements HarnessDriver {
       shell,
     } = context;
 
-    const parts: string[] = ["pi"];
-    parts.push("--session", shell.quote(subagentSessionFile));
-
-    const subagentDonePath = join(subagentsDir, "subagent-done.ts");
-    parts.push("-e", shell.quote(subagentDonePath));
+    const toolAllowlist = buildSubagentToolAllowlist(params.tools ?? agentDefs?.tools);
+    const parts = buildPiSessionArgs(subagentSessionFile, subagentsDir, toolAllowlist, shell.quote);
+    parts.push("--name", shell.quote(params.name.trim() || "subagent"));
 
     if (effectiveModel) {
       parts.push("--model", shell.quote(effectiveModel));
@@ -109,12 +117,7 @@ export class PiHarnessDriver implements HarnessDriver {
       parts.push(flag, shell.quote(syspromptPath));
     }
 
-    const effectiveTools = params.tools ?? agentDefs?.tools;
-    const toolAllowlist = buildSubagentToolAllowlist(effectiveTools);
-    if (toolAllowlist) {
-      parts.push("--tools", shell.quote(toolAllowlist));
-    }
-
+    const denyTools = [...(denySet ?? [])];
     const environment: Record<string, string> = {};
     if (localAgentDir && existsSync(localAgentDir)) {
       environment.PI_CODING_AGENT_DIR = localAgentDir;
@@ -122,9 +125,7 @@ export class PiHarnessDriver implements HarnessDriver {
       environment.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
     }
 
-    if (denySet && denySet.size > 0) {
-      environment.PI_DENY_TOOLS = [...denySet].join(",");
-    }
+    environment.PI_DENY_TOOLS = denyTools.join(",");
     environment.PI_SUBAGENT_NAME = params.name;
     if (params.agent) {
       environment.PI_SUBAGENT_AGENT = params.agent;
@@ -136,7 +137,6 @@ export class PiHarnessDriver implements HarnessDriver {
     const activityFile = getSubagentActivityFile(artifactDir, params.id);
     environment.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
     environment.PI_SUBAGENT_EXIT_FILE = `${activityFile}.exit`;
-    environment.PI_SUBAGENT_SURFACE = surface;
 
     const fullTask = taskDelivery === "direct"
       ? params.task
@@ -176,13 +176,13 @@ export class PiHarnessDriver implements HarnessDriver {
 
     return {
       command,
+      piToolPolicy: { denyTools, toolAllowlist },
       sessionFile: subagentSessionFile,
       cli: "pi",
       launchScriptPreamble: [
         `# Subagent launch script for ${params.name}`,
         `# Generated: ${new Date().toISOString()}`,
         `# Session: ${subagentSessionFile}`,
-        `# Surface: ${surface}`,
         `# Runtime: ${runtimePlan.model} (thinking: ${runtimePlan.thinking})`,
       ],
     };

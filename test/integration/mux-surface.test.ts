@@ -9,11 +9,12 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { unlinkSync } from "node:fs";
+import { unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   getAvailableBackends,
+  getCommandShell,
   setBackend,
   restoreBackend,
   createTestEnv,
@@ -216,7 +217,9 @@ for (const backend of backends) {
         `fs.writeFileSync(${JSON.stringify(byteFile)}, Array.from(chunk).join(','));` +
         "process.exit(0);" +
         "});";
-      const command = `node -e ${JSON.stringify(nodeProgram)}`;
+      const probe = join(env.dir, `escape-probe-${marker}.cjs`);
+      writeFileSync(probe, nodeProgram, "utf8");
+      const command = `node ${getCommandShell().quote(probe)}`;
 
       runScriptInPane(surface, command);
       await waitForScreen(surface, /ESC_READY/, 15_000, 50);

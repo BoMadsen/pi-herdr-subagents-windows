@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { captureGuidanceRequests } from "./guidance-session.ts";
 import {
   cleanupSubagentsForShutdown,
   selectCompletionApi,
@@ -25,6 +26,10 @@ import {
 } from "../pi-extension/subagents/session.ts";
 
 import { isHerdrAvailable, __herdrTest__ } from "../pi-extension/subagents/herdr.ts";
+import {
+  parseSubagentLayout,
+  resolveSubagentLayout,
+} from "../pi-extension/subagents/terminal.ts";
 import {
   loadModelConfig,
   parseModelConfig,
@@ -1509,6 +1514,11 @@ describe("subagent-done.ts", () => {
       assert.equal(shouldAutoExitOnAgentEnd(false, messages), false);
     });
 
+    it("stays open after a tool-use turn", () => {
+      const messages = [{ role: "assistant", stopReason: "toolUse" }];
+      assert.equal(shouldAutoExitOnAgentEnd(false, messages), false);
+    });
+
     it("still exits when the latest turn ended with stopReason=error", () => {
       // Auto-exit subagents must shut down on retry-exhaustion errors so the
       // parent is woken. The error sidecar (written separately) carries the
@@ -2144,83 +2154,25 @@ describe("commands", () => {
 
 describe("tool registration", () => {
   it("advertises named agents and tells callers to preserve their runtime defaults", async () => {
-    await withIsolatedAgentEnv(async ({ globalAgentsDir }) => {
-      writeAgentFile(
-        globalAgentsDir,
-        "researcher",
-        [
-          "name: researcher",
-          "description: Researches external topics using authoritative sources",
-          "model: fake/research",
-          "thinking: max",
-        ].join("\n"),
-      );
+    const [{ prompt }] = await captureGuidanceRequests();
+    assert.match(prompt, /Available named subagents/);
+    assert.match(prompt, /researcher.*Researches external topics using authoritative sources/);
+    assert.match(prompt, /omit.*model.*thinking.*named agent.*defaults/i);
 
-      const { api, registeredTools, eventHandlers } = createMockExtensionApi();
-      (subagentsModule as any).default(api);
-
-      const subagent = registeredTools.find((tool) => tool.name === "subagent");
-      assert.ok(subagent);
-      const sessionStart = eventHandlers.get("session_start")?.[0];
-      assert.ok(sessionStart);
-      sessionStart({}, {
-        hasUI: false,
-        modelRegistry: {
-          find: (provider: string, id: string) => ({ provider, id, reasoning: true }),
-          getAvailable: () => [{
-            provider: "fake",
-            id: "parent",
-            reasoning: true,
-            input: ["text"],
-            contextWindow: 128_000,
-            maxTokens: 16_000,
-            cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-          }],
-          hasConfiguredAuth: () => true,
-        },
-      });
-
-      const guidance = subagent.promptGuidelines.join("\n");
-      assert.match(guidance, /Available named subagents/);
-      assert.match(
-        guidance,
-        /researcher.*Researches external topics using authoritative sources/,
-      );
-      assert.match(guidance, /omit.*model.*thinking.*named agent.*defaults/i);
-      assert.match(
-        subagent.parameters.properties.thinking.description,
-        /named agent's thinking default/i,
-      );
-    });
-  });
-
-  it("refreshes subagent routing guidance from the live authenticated model registry", () => {
-    const { api, registeredTools, eventHandlers } = createMockExtensionApi();
+    const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
-
     const subagent = registeredTools.find((tool) => tool.name === "subagent");
     assert.ok(subagent);
-    const sessionStart = eventHandlers.get("session_start")?.[0];
-    assert.ok(sessionStart);
-    sessionStart({}, {
-      hasUI: false,
-      modelRegistry: {
-        find: (provider: string, id: string) => ({ provider, id, reasoning: true }),
-        getAvailable: () => [{
-          provider: "fake",
-          id: "fast",
-          reasoning: true,
-          input: ["text"],
-          contextWindow: 128_000,
-          maxTokens: 16_000,
-          cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
-        }],
-        hasConfiguredAuth: () => true,
-      },
-    });
+    assert.match(
+      subagent.parameters.properties.thinking.description,
+      /named agent's thinking default/i,
+    );
+  });
 
-    assert.match(subagent.promptGuidelines.join("\n"), /fake\/fast/);
-    assert.match(subagent.promptGuidelines.join("\n"), /inherit the parent runtime/);
+  it("delivers subagent routing guidance from the live authenticated model registry", async () => {
+    const [{ prompt }] = await captureGuidanceRequests();
+    assert.match(prompt, /guidance-test\/fast/);
+    assert.match(prompt, /inherit the parent runtime/);
   });
 
   it("ignores an inherited deny list in a parent process", () => {
@@ -3360,6 +3312,18 @@ describe("herdr.ts", () => {
       assert.deepEqual(result, { kind: "missing", error: "pane gone" });
     });
 
+    it("treats an already-missing pane as successful cleanup", () => {
+      assert.equal(__herdrTest__.isPaneMissingError({
+        stderr: JSON.stringify({ error: { code: "pane_not_found", message: "pane gone" } }),
+        stdout: "",
+      }), true);
+      assert.equal(__herdrTest__.isPaneMissingError({
+        message: "connection refused",
+        stderr: "",
+        stdout: "",
+      }), false);
+    });
+
     it("continues from non-JSON stderr to structured stdout", () => {
       const result = __herdrTest__.parsePaneGetError({
         stderr: "warning: connection closed",
@@ -3401,6 +3365,72 @@ describe("herdr.ts", () => {
         result: { pane: { pane_id: "w1:p1", agent: "pi", agent_status: "paused" } },
       }), "w1:p1");
       assert.deepEqual(result, { kind: "present", agent: "pi", agentStatus: "unknown" });
+    });
+  });
+});
+
+describe("subagent surface layout", () => {
+  describe("buildPaneSplitArgs", () => {
+    it("constructs a right-hand split against the parent pane", () => {
+      assert.deepEqual(__herdrTest__.buildPaneSplitArgs("w1:p1", "right", "/repo"), [
+        "pane",
+        "split",
+        "w1:p1",
+        "--direction",
+        "right",
+        "--no-focus",
+        "--cwd",
+        "/repo",
+      ]);
+    });
+
+    it("constructs a downward split against the parent pane", () => {
+      assert.deepEqual(__herdrTest__.buildPaneSplitArgs("w1:p1", "down", "/repo"), [
+        "pane",
+        "split",
+        "w1:p1",
+        "--direction",
+        "down",
+        "--no-focus",
+        "--cwd",
+        "/repo",
+      ]);
+    });
+  });
+
+  describe("parseSubagentLayout", () => {
+    it("defaults to a tab when the env var is unset", () => {
+      assert.equal(parseSubagentLayout(undefined), "tab");
+    });
+
+    it("defaults to a tab when the env var is empty or whitespace", () => {
+      assert.equal(parseSubagentLayout(""), "tab");
+      assert.equal(parseSubagentLayout("   "), "tab");
+    });
+
+    it("maps `split` to a right-hand split", () => {
+      assert.equal(parseSubagentLayout("split"), "right");
+    });
+
+    it("maps `split:right` to a right-hand split", () => {
+      assert.equal(parseSubagentLayout("split:right"), "right");
+    });
+
+    it("maps `split:down` to a downward split", () => {
+      assert.equal(parseSubagentLayout("split:down"), "down");
+    });
+
+    it("falls back to a tab for unknown values", () => {
+      assert.equal(parseSubagentLayout("side-by-side"), "tab");
+      assert.equal(parseSubagentLayout("tab"), "tab");
+    });
+  });
+
+  describe("resolveSubagentLayout", () => {
+    it("reads PI_SUBAGENT_LAYOUT from the provided environment", () => {
+      assert.equal(resolveSubagentLayout({ PI_SUBAGENT_LAYOUT: "split:down" }), "down");
+      assert.equal(resolveSubagentLayout({ PI_SUBAGENT_LAYOUT: "split" }), "right");
+      assert.equal(resolveSubagentLayout({}), "tab");
     });
   });
 });

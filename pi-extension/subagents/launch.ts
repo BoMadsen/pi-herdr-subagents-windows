@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
-import { closePane, createSubagentPane, setPaneTask } from "./terminal.ts";
+import { closeOwnedTerminal, createSubagentSurface, setPaneTask } from "./terminal.ts";
 
 export function resolveLaunchCwd(base: string, cwd?: string): string {
   const directory = resolve(base, cwd ?? ".");
@@ -16,8 +16,14 @@ export async function launchInNewPane<T>(
   task: string | undefined,
   delayMs: number,
   launch: (surface: string) => T,
-  panes = { create: createSubagentPane, close: closePane, setTask: setPaneTask },
+  providedPanes?: { create(name: string): string; close(surface: string): void; setTask(surface: string, task: string): void },
 ): Promise<{ surface: string; result: T }> {
+  let terminalId = "";
+  const panes = providedPanes ?? {
+    create: (label: string) => createSubagentSurface(label, "tab", (_pane, id) => { terminalId = id; }),
+    close: (surface: string) => closeOwnedTerminal(surface, terminalId),
+    setTask: setPaneTask,
+  };
   const surface = panes.create(name);
   try {
     if (task) panes.setTask(surface, task);

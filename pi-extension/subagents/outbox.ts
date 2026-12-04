@@ -52,7 +52,7 @@ export function deliverJob<T>(job: Job<T>, active: Owner, queued: Set<string>, e
     return e?.type === 'custom_message' && e.customType === job.result!.customType && e.details?.jobId === job.id;
   })) { queued.delete(key); return true; }
   if (queued.has(key)) return false;
-  const warning = job.cleanup === 'closed' ? undefined : job.cleanup ?? 'Panel closure was not confirmed before restart';
+  const warning = job.cleanup === 'closed' || job.cleanup === 'kept-open' ? undefined : job.cleanup ?? 'Panel closure was not confirmed before restart';
   const msg = warning ? { ...job.result, content: `${job.result.content}\n\nCleanup warning: ${warning}`, details: {...job.result.details, cleanupWarning: warning} } : job.result;
   queued.add(key);
   try { send(msg); } catch (error) { queued.delete(key); throw error; }
@@ -62,7 +62,10 @@ export function deliverJob<T>(job: Job<T>, active: Owner, queued: Set<string>, e
 export function finalizeJob<T>(job: Job<T>, message: ResultMessage, close: () => void): void {
   job.result = message;
   saveJob(job); // Never destroy the source of a result before recording it.
-  try { close(); job.cleanup = 'closed'; }
+  try {
+    if (message.details.keepOpen === true) job.cleanup = 'kept-open';
+    else { close(); job.cleanup = 'closed'; }
+  }
   catch (error) { job.cleanup = `Could not close pane ${message.details.surface}: ${String(error)}`; }
   saveJob(job);
 }

@@ -259,13 +259,16 @@ export function startPi(
   // current branch's source directly. Without this, the tests silently run
   // against whatever version is checked out under `~/.pi/agent/git/...`.
   const shell = getCommandShell();
+  // Pass the prompt as a file: PowerShell -> pi.cmd can tokenize embedded quotes.
+  const taskFile = join(testDir, `test-prompt-${uniqueId()}.md`);
+  writeFileSync(taskFile, task, "utf8");
   const cmd = [
     "pi",
     "-ne",
     `-e ${shell.quote(EXTENSION_SOURCE)}`,
     `--model ${shell.quote(model)}`,
     extra,
-    shell.quote(task),
+    shell.quote(`@${taskFile}`),
   ]
     .filter(Boolean)
     .join(" ");

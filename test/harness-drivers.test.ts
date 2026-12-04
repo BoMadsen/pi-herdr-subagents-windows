@@ -38,7 +38,6 @@ function createMockLaunchContext(overrides?: Partial<SubagentLaunchContext>): Su
     effectiveModel: "anthropic/claude-sonnet-4-5",
     effectiveThinking: "medium",
     parentThinking: "medium",
-    surface: "pane-1",
     artifactDir: "/tmp/artifacts",
     sessionDir: "/tmp/sessions",
     subagentSessionFile: "/tmp/sessions/subagent.jsonl",
@@ -158,18 +157,38 @@ describe("Pi Harness Driver", () => {
     }
   }
 
+  it("uses the saved tool policy for the PowerShell launch command", () => {
+    const ctx = createMockLaunchContext({ shell: createCommandShell("powershell"), denySet: new Set(["write"]) });
+    ctx.params.tools = "read";
+    const built = driver.buildCommand(ctx);
+    assert.deepEqual(built.piToolPolicy, { denyTools: ["write"], toolAllowlist: "read,caller_ping,subagent_done" });
+    assert.match(built.command, /\$env:PI_DENY_TOOLS = 'write'/);
+    assert.match(built.command, /--tools 'read,caller_ping,subagent_done'/);
+    assert.ok(built.command.includes(`$env:PI_SUBAGENT_ACTIVITY_FILE = '${join(ctx.artifactDir, "subagent-activity", `${ctx.params.id}.json`)}'`));
+  });
+
   it("builds correct pi invocation command", () => {
     const ctx = createMockLaunchContext({
+      params: { id: "abc12345", name: "  Worker's task  ", task: "Analyze the repository structure" },
       effectiveModel: "anthropic/claude-sonnet-4-5",
       effectiveThinking: "high",
     });
     const built = driver.buildCommand(ctx);
 
     assert.equal(built.cli, "pi");
+    assert.match(built.command, /PI_DENY_TOOLS=''/);
     assert.ok(built.command.includes("pi --session '/tmp/sessions/subagent.jsonl'"));
+    assert.ok(built.command.includes("--name 'Worker'\\''s task'"));
     assert.ok(built.command.includes("--model 'anthropic/claude-sonnet-4-5'"));
     assert.ok(built.command.includes("--thinking 'high'"));
     assert.ok(built.command.includes("echo '__SUBAGENT_DONE_'$?'__'"));
+  });
+
+  it("names a Pi session with a fallback when the display name is blank", () => {
+    const ctx = createMockLaunchContext();
+    ctx.params.name = "  	  ";
+
+    assert.ok(driver.buildCommand(ctx).command.includes("--name 'subagent'"));
   });
 });
 
@@ -300,6 +319,27 @@ describe("Claude Harness Driver", () => {
       driver.formatModel({ provider: "anthropic", modelId: "opus", model: "anthropic/opus" }),
       "opus",
     );
+  });
+
+  it("passes explicit autonomous completion mode, including resumed sessions", () => {
+    const built = driver.buildCommand(createMockLaunchContext({
+      params: { id: "abc12345", name: "worker", task: "Follow-up", resumeSessionId: "previous-session" },
+      effectiveAutoExit: true,
+    }));
+    assert.match(built.command, /PI_CLAUDE_AUTO_EXIT='1' claude/);
+    assert.match(built.command, /--resume 'previous-session'/);
+  });
+
+  it("disables Stop completion for non-auto-exit sessions", () => {
+    const built = driver.buildCommand(createMockLaunchContext({ effectiveAutoExit: false }));
+    assert.match(built.command, /PI_CLAUDE_AUTO_EXIT='0' claude/);
+  });
+
+  it("does not confuse status-notification preferences with completion mode", () => {
+    const built = driver.buildCommand(createMockLaunchContext({
+      shell: createCommandShell("powershell"), effectiveAutoExit: true, effectiveInteractive: true,
+    }));
+    assert.match(built.command, /\$env:PI_CLAUDE_AUTO_EXIT = '1'; claude/);
   });
 
   it("rejects thinking-level overrides for Claude CLI subagents", () => {

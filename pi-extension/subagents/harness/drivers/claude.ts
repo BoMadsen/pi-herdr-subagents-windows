@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import type {
   HarnessDriver,
   SubagentLaunchContext,
@@ -12,7 +12,7 @@ import type { ResolvedRuntimePlan, ThinkingLevel } from "../../runtime-routing.t
 import { extractPaneSummary } from "../pane-summary.ts";
 
 const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? tmpdir(),
+  homedir(),
   ".pi", "agent", "sessions", "claude-code",
 );
 
@@ -23,7 +23,7 @@ function copyClaudeSession(sentinelFile: string): string | null {
     const transcriptPath = readFileSync(transcriptFile, "utf-8").trim();
     if (!transcriptPath || !existsSync(transcriptPath)) return null;
     mkdirSync(CLAUDE_SESSIONS_DIR, { recursive: true });
-    const filename = transcriptPath.split("/").pop() ?? `claude-${Date.now()}.jsonl`;
+    const filename = basename(transcriptPath);
     const dest = join(CLAUDE_SESSIONS_DIR, filename);
     copyFileSync(transcriptPath, dest);
     return filename;
@@ -57,15 +57,13 @@ export class ClaudeHarnessDriver implements HarnessDriver {
       effectiveModel,
       subagentsDir,
       effectiveCwd,
-      surface,
       shell,
     } = context;
 
     const sentinelFile = join(tmpdir(), `pi-claude-${params.id}-done`);
     const pluginDir = join(subagentsDir, "plugin");
 
-    const cmdParts: string[] = [];
-    cmdParts.push("claude");
+    const cmdParts: string[] = ["claude"];
     cmdParts.push("--dangerously-skip-permissions");
 
     if (existsSync(pluginDir)) {
@@ -91,6 +89,7 @@ export class ClaudeHarnessDriver implements HarnessDriver {
     const command = shell.withCompletionSentinel(
       shell.withCwd(shell.withEnvironment(cmdParts.join(" "), {
         PI_CLAUDE_SENTINEL: sentinelFile,
+        PI_CLAUDE_AUTO_EXIT: context.effectiveAutoExit ? "1" : "0",
       }), effectiveCwd),
     );
 
@@ -101,7 +100,6 @@ export class ClaudeHarnessDriver implements HarnessDriver {
       launchScriptPreamble: [
         `# Claude Code subagent launch script for ${params.name}`,
         `# Generated: ${new Date().toISOString()}`,
-        `# Surface: ${surface}`,
       ],
     };
   }
