@@ -33,6 +33,8 @@ import { waitForCompletion } from "./completion.ts";
 import { deliverJob, finalizeJob, readJobs, saveJob, type Job, type Owner, type ResultMessage } from "./outbox.ts";
 import {
   buildAuthenticatedModelCatalog,
+  eligibleSpawnModels,
+  requireSpawnModel,
   resolveRuntimePlan,
   wrapPiModelRegistry,
   THINKING_LEVELS,
@@ -120,11 +122,7 @@ const AUTO_EXIT_GUIDELINE = "Use autoExit: true for delegated tasks, including w
 const subagentRoutingGuidelines = [
   AUTO_EXIT_GUIDELINE,
   "Choose the named agent whose description most closely matches the task; do not use one agent as a generic default.",
-  "Omit model and thinking when invoking a named agent so its configured defaults apply. Passing either field is an explicit one-off override and takes precedence over agent frontmatter.",
-  "For a bare spawn, omit model and thinking to inherit the parent runtime.",
-  "When an intentional runtime override is necessary, prefer changing thinking before changing models: minimal/low for bounded mechanical work, medium for ordinary implementation or review, and high+ for architecture, concurrency, security, or hard diagnosis.",
-  "When overriding a subagent model, use an exact authenticated provider/model-id from the live catalog below. Do not invent aliases or fuzzy names.",
-];
+  "For every spawn (named or bare), choose the exact model ID best suited to the task from the eligible catalog. Use the same subscription and model vendor as yourself. Choosing your current model explicitly is allowed.",];
 
 const ThinkingLevelSchema = Type.Union(
   THINKING_LEVELS.map((level) => Type.Literal(level)),
@@ -146,12 +144,7 @@ const SubagentParams = Type.Object({
   systemPrompt: Type.Optional(
     Type.String({ description: "Appended to system prompt (role instructions)" }),
   ),
-  model: Type.Optional(
-    Type.String({
-      description:
-        "Exact authenticated provider/model-id. Omit to use a named agent's model default, then the configured or parent model. Passing a value explicitly overrides agent frontmatter for this spawn.",
-    }),
-  ),
+  model: Type.String({ description: "Required exact provider/model-id from the caller's eligible model catalog." }),
   thinking: Type.Optional(ThinkingLevelSchema),
   skills: Type.Optional(
     Type.String({ description: "Comma-separated skills (overrides agent default)" }),
@@ -375,7 +368,7 @@ function buildAvailableAgentCatalog(
   const sorted = [...agents].sort((a, b) => a.name.localeCompare(b.name));
   const visible = sorted.slice(0, limit);
   const lines = [
-    "Available named subagents (choose by role; omit model/thinking to use agent defaults):",
+    "Available named subagents (choose by role; validate suggestions against the eligible catalog):",
   ];
 
   for (const agent of visible) {
@@ -611,7 +604,6 @@ interface SubagentRuntime {
   runningSubagents: Map<string, RunningSubagent>;
   pi?: ExtensionAPI;
   latestCtx?: ExtensionContext;
-  modelCatalog?: string;
   agentCatalog?: string;
 }
 
@@ -1125,6 +1117,7 @@ async function launchSubagent(
     sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string };
     cwd: string;
     model?: { provider: string; id: string };
+    scopedModels?: readonly { model: { provider: string; id: string } }[];
     modelRegistry: {
       find(provider: string, modelId: string): any;
       getAvailable?: () => any[];
@@ -1139,14 +1132,15 @@ async function launchSubagent(
 
   const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   if (!ctx.model) throw new Error("Subagent launch requires a resolved parent model");
+  const registry = wrapPiModelRegistry(ctx.modelRegistry);
+  requireSpawnModel(params.model, eligibleSpawnModels(registry, ctx.model, ctx.scopedModels?.map(s => s.model)));
   const runtimePlan = resolveRuntimePlan(
     { model: params.model, thinking: params.thinking },
     {
-      model: resolveModelDefault(params.agent, agentDefs?.model, config.models),
       thinking: agentDefs?.thinking,
     },
     { provider: ctx.model.provider, modelId: ctx.model.id, thinking: parentThinking },
-    wrapPiModelRegistry(ctx.modelRegistry),
+    registry,
   );
   const effectiveThinking = runtimePlan.thinking;
   const effectiveAutoExit = resolveEffectiveAutoExit(params, agentDefs);
@@ -1160,6 +1154,7 @@ async function launchSubagent(
   const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs, ctx.cwd);
   const cliId = agentDefs?.cli ?? "pi";
   const driver = getHarnessDriver(cliId);
+  if (driver.id !== "pi") throw new Error("Use a Pi-backed agent: external CLIs cannot guarantee the caller's subscription.");
   const sessionDir = getSessionDirFor(
     effectiveCwd,
     effectiveAgentDir,
@@ -1568,9 +1563,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       }, 5000);
       retry.unref();
     }
-    runtime.modelCatalog = buildAuthenticatedModelCatalog(
-      wrapPiModelRegistry(ctx.modelRegistry), 24, ctx.scopedModels?.map(({ model }) => model),
-    );
     runtime.agentCatalog = buildAvailableAgentCatalog(
       discoverAgentDefinitions().filter((agent) => !agent.disableModelInvocation),
     );
@@ -1581,9 +1573,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     }
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    const modelCatalog = buildAuthenticatedModelCatalog(eligibleSpawnModels(
+      wrapPiModelRegistry(ctx.modelRegistry), ctx.model, ctx.scopedModels?.map(s => s.model),
+    ));
     const guidelines = event.systemPromptOptions.toolGuidelines.subagent ??= [];
-    for (const catalog of [runtime.agentCatalog, runtime.modelCatalog]) {
+    for (const catalog of [runtime.agentCatalog, modelCatalog]) {
       if (catalog && !guidelines.includes(catalog)) guidelines.push(catalog);
     }
   });

@@ -16,8 +16,8 @@ Call `subagent()` and it **returns immediately**. The sub-agent runs in its own 
 For parallel execution, just call `subagent` multiple times — they all run concurrently:
 
 ```typescript
-subagent({ name: "Scout: Auth", agent: "scout", task: "Analyze auth module" });
-subagent({ name: "Scout: DB", agent: "scout", task: "Map database schema" });
+subagent({ model, name: "Scout: Auth", agent: "scout", task: "Analyze auth module" });
+subagent({ model, name: "Scout: DB", agent: "scout", task: "Map database schema" });
 // Both return immediately, results steer back independently
 ```
 
@@ -148,13 +148,13 @@ Subagent tabs and panes are created without stealing keyboard focus. Launch comm
 | **reviewer**      | Config, then parent   | Reviews code for bugs, security issues, correctness                                      |
 | **visual-tester** | Config, then parent   | Visual QA via Chrome CDP — screenshots, responsive testing, interaction testing          |
 
-Bundled agents use model defaults from `config.json` when configured; otherwise they inherit the parent model. Thinking defaults still come from agent frontmatter or the parent level. For a named agent, callers should omit `model` and `thinking` so those configured defaults apply. Passing either field explicitly is a one-off override and takes precedence over agent frontmatter.
+Every spawn requires the caller to choose an exact model from its eligible catalog. Both the subscription (e.g. GitHub Copilot or OpenAI Codex) and vendor (e.g. OpenAI or Anthropic) must match. Choosing the caller's own model is fine. If the vendor is unrecognized, only that exact model is eligible. Thinking defaults are unchanged.
 
 Agent discovery follows priority: **project-local** (`.pi/agents/`) > **global** (`~/.pi/agent/agents/`) > **package-bundled**. Override any bundled agent by placing your own version in the higher-priority location. The discovered names, descriptions, and runtime defaults are included in the subagent tool guidance so the orchestrator can select by role instead of treating one agent as a generic default.
 
 ### Supported Harness CLIs
 
-Agents default to running with `pi`, but can run inside any supported harness CLI or custom CLI configured via agent frontmatter:
+New tool-driven spawns require the Pi harness to preserve the caller's subscription. External drivers do not share Pi's authentication routing and are rejected for new spawns. Driver formats:
 
 | Harness CLI | Frontmatter `cli:` | Model format | Notes |
 | :--- | :--- | :--- | :--- |
@@ -268,7 +268,7 @@ The copyable example is model-neutral, so it works without requiring credentials
 }
 ```
 
-`models.default` sets the model for subagents that do not specify a model. `models.agents` sets per-agent defaults, keyed by the agent name passed to `subagent({ agent: ... })`. Explicit `model` tool arguments take precedence, followed by agent frontmatter, per-agent config, the global default, and finally the parent model. Model values must be exact authenticated `provider/model-id` references.
+`models.default`, `models.agents` and agent frontmatter can suggest a model in the agent catalog. They cannot select a model implicitly or expand the eligible catalog.
 
 `environment.allowOutsideHerdr` permits orchestration outside the selected host and defaults to `false`. For TUI, the `herdr` CLI and `herdr workspace list` must respond. Tabs use the first workspace when the current pane cannot be resolved. Splits fall back to a new tab without a parent pane. For core, choose `PI_SUBAGENT_BACKEND=herdr-core`; the extension requires `hc` or `herdr-core` and a reachable core server. An override does not bypass this permission.
 
@@ -283,17 +283,17 @@ The copyable example is model-neutral, so it works without requiring credentials
 ## Spawning Subagents
 
 ```typescript
-// Named agent with defaults from agent definition or config.json
-subagent({ name: "Scout", agent: "scout", task: "Analyze the codebase..." });
+// Here and below, model is an exact ID chosen from the caller's eligible catalog.
+subagent({ model, name: "Scout", agent: "scout", task: "Analyze the codebase..." });
 
 // Force a full-context fork for this spawn
-subagent({ name: "Iterate", fork: true, task: "Fix the bug where..." });
+subagent({ model, name: "Iterate", fork: true, task: "Fix the bug where..." });
 
 // Agent defaults can choose a different session-mode via frontmatter
-subagent({ name: "Planner", agent: "planner", task: "Work through the design with me" });
+subagent({ model, name: "Planner", agent: "planner", task: "Work through the design with me" });
 
 // Custom working directory
-subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer", task: "..." });
+subagent({ model, name: "Designer", agent: "game-designer", cwd: "agents/game-designer", task: "..." });
 ```
 
 Pi task sessions auto-close and report back after their final settled response, including when the user has inspected the pane or sent input. Session history remains available for `subagent_resume`. Keeping a session open requires an explicit `autoExit: false` tool argument or `auto-exit: false` agent definition; `interactive: true` alone only controls notifications.
@@ -308,7 +308,7 @@ Pi task sessions auto-close and report back after their final settled response, 
 | `fork`                 | boolean | `false`        | Force the full-context fork mode for this spawn, overriding any agent `session-mode` frontmatter  |
 | `autoExit`             | boolean | agent or `true` | Pi session auto-close policy; tool argument → agent `auto-exit` → `true`. Set `false` only for explicitly persistent interactive sessions. |
 | `interactive`          | boolean | derived        | Suppress parent stall/recovery messages, not completion or auto-exit. Defaults to agent `interactive`, otherwise the inverse of resolved `autoExit`. |
-| `model`                | string  | agent, configured, or parent | Exact authenticated `provider/model-id`; resolution is tool argument → agent frontmatter → per-agent config → global config → parent |
+| `model`                | string  | required | Exact eligible `provider/model-id`, explicitly chosen on every spawn |
 | `thinking`             | string  | agent or parent | Pi thinking level (`off` through `max`); resolution is tool argument → agent frontmatter → parent |
 | `systemPrompt`         | string  | —              | Append to system prompt                                                                           |
 | `skills`               | string  | —              | Comma-separated skill names                                                                       |
@@ -443,7 +443,7 @@ You are a specialized agent that does X...
 | ------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`        | string  | Agent name (used in `agent: "my-agent"`)                                                                                                                                                                                                                                    |
 | `description` | string  | Shown in `subagents_list` output                                                                                                                                                                                                                                            |
-| `model`       | string  | Optional exact authenticated model default; omit to inherit the parent                                                                                                                                                                                                      |
+| `model`       | string  | Suggested model only; the caller must explicitly select an eligible model. |
 | `thinking`    | string  | Optional Pi thinking default (`off` through `max`); omit to inherit the parent                                                                                                                                                                                                                                 |
 | `tools`       | string  | Comma-separated **native pi tools only**: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`                                                                                                                                                                             |
 | `skills`      | string  | Comma-separated skill names to auto-load                                                                                                                                                                                                                                    |
@@ -526,7 +526,7 @@ auto-exit: false
 Or per spawn:
 
 ```typescript
-subagent({ name: "Scout", agent: "scout", interactive: true, task: "..." });
+subagent({ model, name: "Scout", agent: "scout", interactive: true, task: "..." });
 ```
 
 ---
@@ -586,8 +586,8 @@ project/
 ```
 
 ```typescript
-subagent({ name: "Game Designer", cwd: "agents/game-designer", task: "Design the combat system" });
-subagent({ name: "SRE", cwd: "agents/sre", task: "Review deployment pipeline" });
+subagent({ model, name: "Game Designer", cwd: "agents/game-designer", task: "Design the combat system" });
+subagent({ model, name: "SRE", cwd: "agents/sre", task: "Review deployment pipeline" });
 ```
 
 Set a default `cwd` in agent frontmatter:

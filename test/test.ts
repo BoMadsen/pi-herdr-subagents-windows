@@ -2153,16 +2153,17 @@ describe("commands", () => {
 });
 
 describe("tool registration", () => {
-  it("advertises named agents and tells callers to preserve their runtime defaults", async () => {
+  it("advertises named agents and requires explicit model selection", async () => {
     const [{ prompt }] = await captureGuidanceRequests();
     assert.match(prompt, /Available named subagents/);
     assert.match(prompt, /researcher.*Researches external topics using authoritative sources/);
-    assert.match(prompt, /omit.*model.*thinking.*named agent.*defaults/i);
+    assert.match(prompt, /choose an eligible model explicitly/i);
 
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
     const subagent = registeredTools.find((tool) => tool.name === "subagent");
     assert.ok(subagent);
+    assert.ok(subagent.parameters.required.includes("model"));
     assert.match(
       subagent.parameters.properties.thinking.description,
       /named agent's thinking default/i,
@@ -2172,7 +2173,7 @@ describe("tool registration", () => {
   it("delivers subagent routing guidance from the live authenticated model registry", async () => {
     const [{ prompt }] = await captureGuidanceRequests();
     assert.match(prompt, /guidance-test\/fast/);
-    assert.match(prompt, /inherit the parent runtime/);
+    assert.match(prompt, /same subscription and model vendor/i);
   });
 
   it("ignores an inherited deny list in a parent process", () => {

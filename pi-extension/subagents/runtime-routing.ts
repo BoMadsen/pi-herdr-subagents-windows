@@ -288,12 +288,36 @@ function formatTokenCount(value: number | undefined): string | undefined {
   return String(value);
 }
 
+type ModelKey = Pick<RoutingModel, "provider" | "id">;
+
+// Aggregators such as Copilot serve multiple vendors. Unknown IDs can only
+// match themselves; never treat two unrecognized families as equivalent.
+function vendor(id: string): string | undefined {
+  if (/^(?:gpt(?:-|$)|o[1-9](?:-|$)|codex(?:-|$))/i.test(id)) return "openai";
+  if (/^claude(?:-|$)/i.test(id)) return "anthropic";
+  if (/^gemini(?:-|$)/i.test(id)) return "google";
+  if (/^grok(?:-|$)/i.test(id)) return "xai";
+}
+
+export function eligibleSpawnModels(registry: ModelRegistryAdapter, parent?: ModelKey, scope?: ModelKey[]): RoutingModel[] {
+  if (!parent) return [];
+  const family = vendor(parent.id);
+  return registry.available().filter(m => m.provider === parent.provider &&
+    (m.id === parent.id || (family !== undefined && vendor(m.id) === family)) &&
+    (!scope?.length || scope.some(s => s.provider === m.provider && s.id === m.id)) &&
+    registry.hasConfiguredAuth(m));
+}
+
+export function requireSpawnModel(choice: string | undefined, models: RoutingModel[]): void {
+  const refs = models.map(m => `${m.provider}/${m.id}`);
+  if (!choice || !refs.includes(choice)) throw new RuntimeResolutionError(
+    `Explicitly choose a model on the caller's subscription from the same vendor. Allowed: ${refs.join(", ") || "(none)"}`);
+}
+
 export function buildAuthenticatedModelCatalog(
-  registry: ModelRegistryAdapter,
+  source: RoutingModel[],
   limit = 24,
-  scopedModels?: RoutingModel[],
 ): string {
-  const source = scopedModels?.length ? scopedModels : registry.available();
   const models = [...source].sort((a, b) =>
     `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`),
   );
@@ -313,12 +337,12 @@ export function buildAuthenticatedModelCatalog(
     ].filter(Boolean);
     lines.push(`- ${model.provider}/${model.id} — ${facts.join(", ")}`);
   }
-  if (models.length === 0) lines.push("- none discovered; inherit the parent runtime");
+  if (models.length === 0) lines.push("- no eligible models; do not spawn");
   if (models.length > visibleModels.length) {
     lines.push(`- … ${models.length - visibleModels.length} more authenticated models omitted`);
   }
   lines.push(
-    "Named agents keep their configured runtime when model and thinking overrides are omitted; bare spawns inherit the parent runtime. Pass overrides only when intentional.",
+    "Choose an eligible model explicitly for each spawn, including named agents.",
   );
   return lines.join("\n");
 }

@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import {
   RuntimeResolutionError,
   buildAuthenticatedModelCatalog,
+  eligibleSpawnModels,
+  requireSpawnModel,
   modelForCli,
   resolveRuntimePlan,
   wrapPiModelRegistry,
@@ -227,7 +229,7 @@ describe("authenticated model catalog", () => {
       model("fake", "parent", { input: ["text", "image"], contextWindow: 200_000 }),
       model("other", "plain", { reasoning: false, cost: { input: 0, output: 0 } }),
     ];
-    const catalog = buildAuthenticatedModelCatalog(registry(available));
+    const catalog = buildAuthenticatedModelCatalog(available);
     assert.match(catalog, /fake\/parent/);
     assert.match(catalog, /reasoning \(off\/minimal\/low\/medium\/high\)/);
     assert.match(catalog, /text\+image/);
@@ -236,20 +238,31 @@ describe("authenticated model catalog", () => {
     assert.match(catalog, /non-reasoning/);
     assert.match(
       catalog,
-      /Named agents keep their configured runtime when model and thinking overrides are omitted/,
+      /Choose an eligible model explicitly/,
     );
+  });
+
+  it("requires an explicit choice within both subscription and vendor", () => {
+    const entries = [model("github-copilot", "gpt-5"), model("github-copilot", "o3"),
+      model("github-copilot", "claude-sonnet"), model("openai-codex", "gpt-5")];
+    const eligible = eligibleSpawnModels(registry(entries), entries[0]);
+    for (const m of entries.slice(0, 2)) requireSpawnModel(`${m.provider}/${m.id}`, eligible);
+    for (const ref of [undefined, "", "o3", "github-copilot/claude-sonnet", "openai-codex/gpt-5"]) {
+      assert.throws(() => requireSpawnModel(ref, eligible), /Allowed: github-copilot\/gpt-5, github-copilot\/o3/);
+    }
+    assert.deepEqual(eligibleSpawnModels(registry(entries), entries[0], [entries[1]]), [eligible[1]]);
   });
 
   it("uses scoped models when provided", () => {
     const available = [model("fake", "parent"), model("other", "fast")];
-    const catalog = buildAuthenticatedModelCatalog(registry(available), 24, [available[1]]);
+    const catalog = buildAuthenticatedModelCatalog(eligibleSpawnModels(registry(available), available[1], [available[1]]));
     assert.doesNotMatch(catalog, /fake\/parent/);
     assert.match(catalog, /other\/fast/);
   });
 
   it("caps large catalogs and reports omitted models", () => {
     const available = Array.from({ length: 30 }, (_, index) => model("fake", `model-${index}`));
-    const catalog = buildAuthenticatedModelCatalog(registry(available), 5);
+    const catalog = buildAuthenticatedModelCatalog(available, 5);
     assert.equal((catalog.match(/^- fake\//gm) ?? []).length, 5);
     assert.match(catalog, /25 more authenticated models omitted/);
   });

@@ -13,7 +13,7 @@ describe("provider-bound subagent guidance", () => {
       assert.equal(prompt.split("Authenticated subagent models").length - 1, 1);
       assert.match(prompt, /researcher.*Researches external topics using authoritative sources/);
       assert.match(prompt, /^- guidance-test\/fast /m);
-      assert.match(prompt, /^- guidance-test\/research /m);
+      assert.doesNotMatch(prompt, /^- guidance-test\/research /m);
       assert.doesNotMatch(prompt, /becomes available after session start|PRIVATE_AGENT_DESCRIPTION|private-agent/);
     }
   });

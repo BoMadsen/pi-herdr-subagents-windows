@@ -61,10 +61,11 @@ test("Pi tool policy follows the saved session across repeated resumes", async (
   const parent = join(root, "parent.jsonl");
   writeFileSync(parent, '{"type":"session","version":3,"id":"parent"}\n');
   const entries: { type: string; customType: string; details: { jobId: string; exitCode: number } }[] = [];
+  const model = { provider: "fixture", id: "fixture" };
   const ctx = {
     cwd: root,
-    model: { provider: "fixture", id: "fixture" },
-    modelRegistry: { find: () => null },
+    model,
+    modelRegistry: { find: () => model, getAvailable: () => [model] },
     sessionManager: { getSessionFile: () => parent, getSessionDir: () => root, getSessionId: () => "parent", getEntries: () => entries },
     isIdle: () => true, hasPendingMessages: () => false,
   };
@@ -93,10 +94,10 @@ test("Pi tool policy follows the saved session across repeated resumes", async (
     assert.equal(entries.find(e => e.details.jobId === result.details.id)!.details.exitCode, 0);
     return result.details;
   }
-  const first = await launch("subagent", { name: "First", agent: "policy-fixture", task: "fixture" });
+  const first = await launch("subagent", { name: "First", model: "fixture/fixture", agent: "policy-fixture", task: "fixture" });
   const sessionPath = first.sessionFile;
   assert.ok(sessionPath.startsWith(join(agentDir, "sessions") + sep), "spawn returns the physical session path");
-  const override = await launch("subagent", { name: "Override", agent: "policy-fixture", tools: "bash", task: "fixture" });
+  const override = await launch("subagent", { name: "Override", model: "fixture/fixture", agent: "policy-fixture", tools: "bash", task: "fixture" });
   rmSync(agent);
   handlers.get("session_shutdown")({ reason: "quit" }, ctx);
   start();
@@ -119,7 +120,7 @@ test("Pi tool policy follows the saved session across repeated resumes", async (
   }
   await assertPolicyError(parent);
 
-  const unrestricted = await launch("subagent", { name: "Unrestricted", task: "fixture", fork: true });
+  const unrestricted = await launch("subagent", { model: "fixture/fixture", name: "Unrestricted", task: "fixture", fork: true });
   await launch("subagent_resume", { sessionPath: unrestricted.sessionFile });
   const noPolicy = { session: unrestricted.sessionFile, denied: [], allowed: "default" };
   assert.deepEqual(launches().slice(-2), [noPolicy, noPolicy]);
