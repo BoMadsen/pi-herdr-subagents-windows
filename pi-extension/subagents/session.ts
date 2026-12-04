@@ -123,6 +123,19 @@ export function findObservedSessionRuntime(entries: SessionEntry[]): ObservedSes
   return observed;
 }
 
+// A normal CLI exit is not proof the model succeeded: if publishing the exit
+// record failed, use the *latest child turn* to recover an exhausted provider error.
+export function lastTurnFailure(entries: SessionEntry[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e.type !== "message") continue;
+    const msg = e.message as { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+    if (msg?.role === "assistant") return msg.stopReason === "error"
+      ? msg.errorMessage?.trim() || "Pi stopped with a provider/agent error (no diagnostic text)." : undefined;
+  }
+  return undefined;
+}
+
 export function findLastAssistantMessage(entries: SessionEntry[]): string | null {
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];

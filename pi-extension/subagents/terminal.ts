@@ -58,7 +58,7 @@ export function createCommandShell(kind: CommandShellKind = process.platform ===
       scriptExtension: ".ps1",
       quote: quotePowerShell,
       withCwd(command, cwd) {
-        return cwd ? `Set-Location -LiteralPath ${quotePowerShell(cwd)}; ${command}` : command;
+        return cwd ? `Set-Location -LiteralPath ${quotePowerShell(cwd)} -ErrorAction Stop; ${command}` : command;
       },
       withEnvironment(command, environment) {
         const assignments = Object.entries(environment ?? {})
@@ -66,7 +66,7 @@ export function createCommandShell(kind: CommandShellKind = process.platform ===
         return assignments.length > 0 ? `${assignments.join("; ")}; ${command}` : command;
       },
       withCompletionSentinel(command) {
-        return `${command}; $subagentExitCode = $LASTEXITCODE; Write-Output ("__SUBAGENT_DONE_{0}__" -f $subagentExitCode)`;
+        return `try { $ErrorActionPreference = 'Stop'; ${command}; $subagentExitCode = [int]$LASTEXITCODE } catch { [Console]::Error.WriteLine($_); $subagentExitCode = 1 }; Write-Output ("__SUBAGENT_DONE_{0}__" -f $subagentExitCode); exit $subagentExitCode`;
       },
     };
   }

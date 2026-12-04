@@ -5,6 +5,7 @@ import type {
   SubagentLaunchContext,
   BuiltHarnessCommand,
 } from "../types.ts";
+import { getSubagentActivityFile } from "../../activity.ts";
 import type { ResolvedRuntimePlan } from "../../runtime-routing.ts";
 
 const SUBAGENT_CONTROL_TOOLS = ["caller_ping", "subagent_done"] as const;
@@ -132,8 +133,9 @@ export class PiHarnessDriver implements HarnessDriver {
     environment.PI_SUBAGENT_AUTO_EXIT = effectiveAutoExit ? "1" : "0";
     environment.PI_SUBAGENT_SESSION = subagentSessionFile;
     environment.PI_SUBAGENT_ID = params.id;
-    const activityFile = join(artifactDir, `subagent-activity-${params.id}.json`);
+    const activityFile = getSubagentActivityFile(artifactDir, params.id);
     environment.PI_SUBAGENT_ACTIVITY_FILE = activityFile;
+    environment.PI_SUBAGENT_EXIT_FILE = `${activityFile}.exit`;
     environment.PI_SUBAGENT_SURFACE = surface;
 
     const fullTask = taskDelivery === "direct"

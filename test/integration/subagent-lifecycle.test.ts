@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getCommandShell } from "../../pi-extension/subagents/terminal.ts";
 import {
   getAvailableBackends,
   setBackend,
@@ -83,7 +84,8 @@ for (const backend of backends) {
         `After you receive the subagent result, say INTEGRATION_COMPLETE.`,
       ].join("\n");
 
-      startPi(surface, env.dir, task);
+      const parentFile = join(env.dir, `parent-${id}.jsonl`);
+      startPi(surface, env.dir, task, { extraArgs: `--session ${getCommandShell().quote(parentFile)}` });
 
       // Verify: subagent created the marker file
       const content = await waitForFile(markerFile, PI_TIMEOUT, /PASS/);
@@ -92,12 +94,13 @@ for (const backend of backends) {
         `Marker file should contain PASS_${id}. Got: ${content.trim()}`,
       );
 
-      // Verify: outer pi received the subagent result
-      const screen = await waitForScreen(
-        surface,
-        /INTEGRATION_COMPLETE|completed|Sub-agent.*"Echo/i,
-        PI_TIMEOUT,
-      );
+      // Child output alone is insufficient: the parent can still record a startup failure.
+      const log = await waitForFile(parentFile, PI_TIMEOUT, /^\{[^\n]*"customType":"subagent_result"/m);
+      const receipt = log.trim().split("\n").map(line => JSON.parse(line)).find(entry =>
+        entry.type === "custom_message" && entry.customType === "subagent_result" && entry.details?.name === `Echo-${id}`);
+      assert.ok(receipt, "Missing result in parent session");
+      assert.equal(receipt.details.exitCode, 0, receipt.content);
+      const screen = receipt.content as string;
 
       // Verify: session file was created (shown in steer result)
       const sessionMatch = screen.match(/Session:\s*(\S+\.jsonl)/);

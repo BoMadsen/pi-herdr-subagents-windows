@@ -2,7 +2,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { keyHint } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { closeOwnedSurface, terminalIdentity } from "./herdr.ts";
+import { launchInNewPane, resolveLaunchCwd } from "./launch.ts";
 import { fileURLToPath } from "node:url";
 import {
   readdirSync,
@@ -12,10 +14,10 @@ import {
   mkdirSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
 import {
   isTerminalAvailable,
   terminalSetupHint,
-  createSubagentPane,
   runScriptInPane,
   closePane,
   interruptPane,
@@ -23,9 +25,9 @@ import {
   readPane,
   readPaneAsync,
   inspectPane,
-  setPaneTask,
 } from "./terminal.ts";
 import { waitForCompletion } from "./completion.ts";
+import { deliverJob, finalizeJob, readJobs, saveJob, type Job, type Owner, type ResultMessage } from "./outbox.ts";
 import {
   buildAuthenticatedModelCatalog,
   resolveRuntimePlan,
@@ -44,6 +46,7 @@ import { loadModelConfig, resolveModelDefault, type ModelConfig } from "./model-
 import {
   findLastAssistantMessage,
   findObservedSessionRuntime,
+  lastTurnFailure,
   getNewEntries,
   seedSubagentSessionFile,
 } from "./session.ts";
@@ -387,16 +390,12 @@ function buildAvailableAgentCatalog(
 function resolveSubagentPaths(
   params: Static<typeof SubagentParams>,
   agentDefs: AgentDefaults | null,
-): { effectiveCwd: string | null; localAgentDir: string | null; effectiveAgentDir: string } {
-  const rawCwd = params.cwd ?? agentDefs?.cwd ?? null;
-  const cwdIsFromAgent = !params.cwd && agentDefs?.cwd != null;
-  const cwdBase = cwdIsFromAgent ? getAgentConfigDir() : process.cwd();
-  const effectiveCwd = rawCwd
-    ? rawCwd.startsWith("/")
-      ? rawCwd
-      : join(cwdBase, rawCwd)
-    : null;
-  const localAgentDir = effectiveCwd ? join(effectiveCwd, ".pi", "agent") : null;
+  parentCwd: string,
+): { effectiveCwd: string; localAgentDir: string | null; effectiveAgentDir: string } {
+  const rawCwd = params.cwd ?? agentDefs?.cwd;
+  const base = params.cwd == null && agentDefs?.cwd ? getAgentConfigDir() : parentCwd;
+  const effectiveCwd = resolveLaunchCwd(base, rawCwd);
+  const localAgentDir = rawCwd ? join(effectiveCwd, ".pi", "agent") : null;
   const effectiveAgentDir =
     localAgentDir && existsSync(localAgentDir) ? localAgentDir : getAgentConfigDir();
   return { effectiveCwd, localAgentDir, effectiveAgentDir };
@@ -520,6 +519,9 @@ function resolveResultPresentation(
     ? `\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`
     : "";
 
+  if (result.errorMessage && (/\nJob: /.test(result.errorMessage) || result.errorMessage.startsWith('Subagent pane disappeared'))) {
+    return `Sub-agent "${name}" failed (exit code ${result.exitCode}).\n\n${result.errorMessage}${sessionRef}`;
+  }
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
     // produce a usable result — surface the underlying provider/network
@@ -560,15 +562,20 @@ interface SubagentResult {
  * State for a launched (but not yet completed) subagent.
  */
 interface RunningSubagent {
+  entryCountBefore?: number;
+  completion?: Awaited<ReturnType<typeof waitForCompletion>>;
   id: string;
   name: string;
   task: string;
   agent?: string;
   surface: string;
+  terminalId?: string;
+  cwd?: string;
   startTime: number;
   sessionFile: string;
   launchScriptFile?: string;
   activityFile?: string;
+  exitFile?: string;
   activity?: SubagentActivityState;
   activityRead?: {
     ok: boolean;
@@ -600,6 +607,8 @@ interface RunningSubagent {
 }
 
 interface SubagentRuntime {
+  queued?: Set<string>;
+  enqueue?: (job: Job<RunningSubagent>) => void;
   runningSubagents: Map<string, RunningSubagent>;
   pi?: ExtensionAPI;
   latestCtx?: ExtensionContext;
@@ -1084,6 +1093,7 @@ export const __test__ = {
   requestSubagentInterrupt,
   handleSubagentInterrupt,
   resolveResultPresentation,
+  watchSubagent,
   resolveResumeLaunchBehavior,
   formatAutoExitNotice,
   runningSubagents,
@@ -1119,10 +1129,9 @@ async function launchSubagent(
     };
   },
   parentThinking: ThinkingLevel,
-  options?: { surface?: string },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
-  const id = Math.random().toString(16).slice(2, 10);
+  const id = randomUUID();
 
   const agentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
   if (!ctx.model) throw new Error("Subagent launch requires a resolved parent model");
@@ -1144,34 +1153,18 @@ async function launchSubagent(
   const sessionId = ctx.sessionManager.getSessionId();
   const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
-  const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs);
-  const targetCwdForSession = effectiveCwd ?? ctx.cwd;
-  const sessionDir = getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
+  const { effectiveCwd, localAgentDir, effectiveAgentDir } = resolveSubagentPaths(params, agentDefs, ctx.cwd);
+  const sessionDir = getDefaultSessionDirFor(effectiveCwd, effectiveAgentDir);
 
   // Generate a deterministic session file path for this subagent.
   // This eliminates race conditions when multiple agents launch simultaneously —
   // each agent knows exactly which file is theirs.
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 23) + "Z";
-  const uuid = [
-    id,
-    Math.random().toString(16).slice(2, 10),
-    Math.random().toString(16).slice(2, 10),
-    Math.random().toString(16).slice(2, 6),
-  ].join("-");
-  const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
+  const subagentSessionFile = join(sessionDir, `${timestamp}_${id}.jsonl`);
 
   const cliId = agentDefs?.cli ?? "pi";
   const driver = getHarnessDriver(cliId);
   driver.validateRuntimePlan?.(runtimePlan, parentThinking);
-
-  const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSubagentPane(params.name);
-  if (params.task) {
-    setPaneTask(surface, params.task);
-  }
-  if (!surfacePreCreated) {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-  }
 
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
@@ -1180,10 +1173,11 @@ async function launchSubagent(
       mode: launchBehavior.seededSessionMode,
       parentSessionFile: sessionFile,
       childSessionFile: subagentSessionFile,
-      childCwd: targetCwdForSession,
+      childCwd: effectiveCwd,
     });
   }
 
+  const entryCountBefore = launchBehavior.seededSessionMode ? getNewEntries(subagentSessionFile, 0).length : 0;
   const activityFile = getSubagentActivityFile(artifactDir, id);
   if (driver.hasActivitySnapshots) {
     mkdirSync(dirname(activityFile), { recursive: true });
@@ -1206,34 +1200,6 @@ async function launchSubagent(
   const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
   const effectiveModel = driver.formatModel(runtimePlan);
 
-  const built = driver.buildCommand({
-    params: { ...params, id },
-    agentDefs,
-    runtimePlan,
-    effectiveModel,
-    effectiveThinking,
-    parentThinking,
-    surface,
-    artifactDir,
-    sessionDir,
-    subagentSessionFile,
-    effectiveCwd,
-    localAgentDir,
-    effectiveAutoExit,
-    effectiveInteractive,
-    inheritsConversationContext,
-    taskDelivery: launchBehavior.taskDelivery,
-    denySet,
-    identity,
-    identityInSystemPrompt: Boolean(identityInSystemPrompt),
-    systemPromptMode,
-    roleBlock,
-    modeHint,
-    summaryInstruction,
-    subagentsDir: SUBAGENTS_DIR,
-    shell: commandShell,
-  });
-
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1242,18 +1208,53 @@ async function launchSubagent(
     .replace(/^-|-$/g, "") || "subagent"}-${id}${commandShell.scriptExtension}`;
   const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
 
-  runScriptInPane(surface, built.command, {
-    scriptPath: launchScriptFile,
-    scriptPreamble: (built.launchScriptPreamble ?? [
-      `# Subagent launch script for ${params.name}`,
-      `# Generated: ${new Date().toISOString()}`,
-      `# Surface: ${surface}`,
-    ]).join("\n"),
+  const { surface, result: { built, terminalId } } = await launchInNewPane(params.name, params.task, getShellReadyDelayMs(), (surface) => {
+    const terminalId = terminalIdentity(surface);
+    if (!terminalId) throw new Error(`Launch pane ${surface} disappeared`);
+    const built = driver.buildCommand({
+      params: { ...params, id },
+      agentDefs,
+      runtimePlan,
+      effectiveModel,
+      effectiveThinking,
+      parentThinking,
+      surface,
+      artifactDir,
+      sessionDir,
+      subagentSessionFile,
+      effectiveCwd,
+      localAgentDir,
+      effectiveAutoExit,
+      effectiveInteractive,
+      inheritsConversationContext,
+      taskDelivery: launchBehavior.taskDelivery,
+      denySet,
+      identity,
+      identityInSystemPrompt: Boolean(identityInSystemPrompt),
+      systemPromptMode,
+      roleBlock,
+      modeHint,
+      summaryInstruction,
+      subagentsDir: SUBAGENTS_DIR,
+      shell: commandShell,
+    });
+    runScriptInPane(surface, built.command, {
+      scriptPath: launchScriptFile,
+      scriptPreamble: (built.launchScriptPreamble ?? [
+        `# Subagent launch script for ${params.name}`,
+        `# Generated: ${new Date().toISOString()}`,
+        `# Surface: ${surface}`,
+      ]).join("\n"),
+    });
+    return { built, terminalId };
   });
 
   const running: RunningSubagent = {
     id,
     name: params.name,
+    cwd: effectiveCwd,
+    terminalId,
+    entryCountBefore,
     task: params.task,
     agent: params.agent,
     surface,
@@ -1266,6 +1267,7 @@ async function launchSubagent(
     interactive: effectiveInteractive,
     runtimePlan,
     activityFile: driver.hasActivitySnapshots ? activityFile : undefined,
+    exitFile: built.cli === "pi" ? `${activityFile}.exit` : undefined,
     lifecycle: !driver.hasActivitySnapshots
       ? markProcessRunning(createLifecycle(startTime), Date.now())
       : createLifecycle(startTime),
@@ -1283,14 +1285,26 @@ async function launchSubagent(
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
+  checkpoint: () => void,
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
 
   try {
-    const result = await waitForCompletion(signal, {
+    const result = running.completion ?? await waitForCompletion(signal, {
       intervalMs: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
+      exitFile: running.exitFile,
+      piChild: running.activityFile ? {
+        id: running.id, surface, activityFile: running.activityFile,
+        cwd: running.cwd,
+        launchScriptFile: running.launchScriptFile,
+        onStall(message) {
+          if (running.interactive || !statusConfig.enabled || !shouldDeliverSubagentCompletion(running)) return;
+          runtime.pi?.sendMessage({ customType: "subagent_status", content: message, display: true,
+            details: { id: running.id, surface, lastProgressWarning: true } }, { triggerTurn: true, deliverAs: "steer" });
+        },
+      } : undefined,
       readTerminalTail: () => readPaneAsync(surface, 5),
       inspectPane: async () => inspectPane(surface),
       onPaneInspection: (inspection: PaneInspection, observedAt: number) => {
@@ -1303,6 +1317,9 @@ async function watchSubagent(
       },
     });
 
+    signal.throwIfAborted();
+    running.completion = result;
+    checkpoint();
     const detectedAt = Date.now();
     running.lifecycle = markCompletionDetected(running.lifecycle, result, detectedAt);
     updateWidget();
@@ -1320,7 +1337,6 @@ async function watchSubagent(
       });
 
       if (extracted) {
-        closePane(surface);
         running.lifecycle = result.exitCode === 0
           ? markCompleted(running.lifecycle, Date.now())
           : markFailed(running.lifecycle, result.errorMessage ?? extracted.summary, Date.now(), result.exitCode);
@@ -1329,6 +1345,7 @@ async function watchSubagent(
           name,
           task,
           summary: extracted.summary,
+          ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
           exitCode: result.exitCode,
           elapsed,
           ...(extracted.sessionId ? { claudeSessionId: extracted.sessionId } : {}),
@@ -1340,7 +1357,11 @@ async function watchSubagent(
     // Pi subagent result extraction
     let summary: string;
     if (existsSync(sessionFile)) {
-      const allEntries = getNewEntries(sessionFile, 0);
+      const allEntries = getNewEntries(sessionFile, running.entryCountBefore ?? 0);
+      if (result.reason === "sentinel") {
+        const failure = lastTurnFailure(allEntries);
+        if (failure) { result.exitCode ||= 1; result.errorMessage = failure; }
+      }
       const observed = findObservedSessionRuntime(allEntries);
       if (running.runtimePlan && observed.provider && observed.modelId) {
         const observedModel = `${observed.provider}/${observed.modelId}`;
@@ -1382,7 +1403,6 @@ async function watchSubagent(
           : "Sub-agent exited without output";
     }
 
-    closePane(surface);
     running.lifecycle = result.exitCode === 0
       ? markCompleted(running.lifecycle, Date.now())
       : markFailed(running.lifecycle, result.errorMessage ?? summary, Date.now(), result.exitCode);
@@ -1398,9 +1418,6 @@ async function watchSubagent(
       ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
     };
   } catch (err: any) {
-    try {
-      closePane(surface);
-    } catch {}
     running.lifecycle = markFailed(
       running.lifecycle,
       signal.aborted ? "Subagent cancelled." : err?.message ?? String(err),
@@ -1424,6 +1441,7 @@ async function watchSubagent(
       name,
       task,
       summary: `Subagent error: ${err?.message ?? String(err)}`,
+      ...(running.completion?.errorMessage ? { errorMessage: running.completion.errorMessage } : {}),
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
@@ -1431,13 +1449,108 @@ async function watchSubagent(
   }
 }
 
+function getDeliveryOwner(ctx: ExtensionContext): Owner | undefined {
+  const sessionFile = ctx.sessionManager?.getSessionFile();
+  if (!sessionFile) return undefined;
+  const sessionId = ctx.sessionManager.getSessionId();
+  return { sessionFile, sessionId, directory: join(getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId), 'subagent-jobs') };
+}
+
+function resultMessage(running: RunningSubagent, result: SubagentResult): ResultMessage {
+  const { ping, ...details } = result;
+  let content = ping
+    ? `Sub-agent "${ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${ping.message}\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`
+    : resolveResultPresentation(result, running.name);
+  if (running.runtimePlan?.runtimeMismatch) content += `\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`;
+  return { customType: ping ? 'subagent_ping' : 'subagent_result', display: true, content,
+    details: { ...details, ...ping, agent: running.agent, runtimePlan: running.runtimePlan, surface: running.surface, jobId: running.id } };
+}
+
+function superviseJob(job: Job<RunningSubagent>) {
+  const running = job.running;
+  const controller = new AbortController();
+  running.abortController = controller;
+  const warn = (error: unknown) => {
+    const message = `Unable to persist result for job ${job.id} (pane ${running.surface}); will retry: ${String(error)}`;
+    console.warn(message);
+    if (runtime.latestCtx?.sessionManager.getSessionId() === job.owner.sessionId) runtime.latestCtx.ui.notify(message, "warning");
+  };
+  void watchSubagent(running, controller.signal, () => { try { saveJob(job); } catch (e) { warn(e); } }).then(result => {
+    // Shutdown detaches this watcher. Its durable job will be adopted on resume.
+    if (controller.signal.aborted || !shouldDeliverSubagentCompletion(running)) return;
+    const message = resultMessage(running, result);
+    const finish = (attempt: number) => {
+      if (controller.signal.aborted) return;
+      try { finalizeJob(job, message, () => closeOwnedSurface(running.surface, running.terminalId ?? "")); }
+      catch (error) {
+        if (attempt === 0) warn(error);
+        setTimeout(() => finish(attempt + 1), Math.min(60_000, 5000 * (attempt + 1))).unref();
+        return;
+      }
+      runningSubagents.delete(job.id);
+      runtime.enqueue?.(job);
+      updateWidget();
+    };
+    finish(0);
+  }).catch(error => console.error(`Subagent ${job.id} finalization failed:`, error));
+}
+
+function startJob(running: RunningSubagent, owner: Owner) {
+  const job: Job<RunningSubagent> = { version: 1, id: running.id, owner, running };
+  try { saveJob(job); } catch (error) {
+    runningSubagents.delete(running.id);
+    try { closePane(running.surface); } catch (cleanup) {
+      throw new Error(`Could not record job ${running.id}: ${error}; could not close pane ${running.surface}: ${cleanup}`);
+    }
+    throw error;
+  }
+  superviseJob(job);
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
-  runtime.pi = pi;
+  let retry: ReturnType<typeof setInterval> | undefined;
 
   // Capture the UI context for widget updates and restore presentation for
   // subagents whose watchers survived a reload.
   pi.on("session_start", (_event, ctx) => {
     runtime.latestCtx = ctx;
+    runtime.pi = pi;
+    const owner = getDeliveryOwner(ctx);
+    if (owner) {
+      const queued = runtime.queued ??= new Set<string>();
+      const pending = new Map<string, Job<RunningSubagent>>();
+      runtime.enqueue = job => {
+        if (job.owner.sessionId !== owner.sessionId || job.owner.sessionFile !== owner.sessionFile) return;
+        pending.set(job.id, job);
+        try {
+          const received = deliverJob(job, owner, queued, ctx.sessionManager.getEntries(),
+            message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" }));
+          if (received) pending.delete(job.id);
+        }
+        catch (error) { console.warn(`Subagent ${job.id} delivery pending:`, error); }
+      };
+      for (const job of readJobs<RunningSubagent>(owner, console.warn)) {
+        if (job.result) {
+          // Crash after the outcome was saved but before cleanup finished. Do not
+          // adopt a recycled pane id, even if it is in the same workspace.
+          if (!job.cleanup && job.running.terminalId) {
+            try { finalizeJob(job, job.result, () => closeOwnedSurface(job.running.surface, job.running.terminalId!)); }
+            catch (e) { console.warn(`Could not persist recovered cleanup for ${job.id}:`, e); }
+          }
+          runtime.enqueue(job);
+        } else if (!runningSubagents.has(job.id)) {
+          runningSubagents.set(job.id, job.running);
+          superviseJob(job);
+        }
+      }
+      retry = setInterval(() => {
+        // sendMessage can accept then drop a steer (for example on a model error).
+        // Retry only once Pi is idle and there is no queued turn left to write it.
+        if (ctx.isIdle() && !ctx.hasPendingMessages()) queued.clear();
+        for (const job of pending.values()) runtime.enqueue?.(job);
+      }, 5000);
+      retry.unref();
+    }
     runtime.modelCatalog = buildAuthenticatedModelCatalog(wrapPiModelRegistry(ctx.modelRegistry));
     runtime.agentCatalog = buildAvailableAgentCatalog(
       discoverAgentDefinitions().filter((agent) => !agent.disableModelInvocation),
@@ -1467,6 +1580,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       (globalThis as any)[STATUS_INTERVAL_KEY] = null;
     }
 
+    clearInterval(retry);
+    runtime.enqueue = undefined;
+    if (event.reason !== 'reload') runtime.queued = undefined;
+    runtime.latestCtx = undefined;
+    runtime.pi = undefined;
     cleanupSubagentsForShutdown((event as any).reason, runningSubagents);
   });
 
@@ -1554,96 +1672,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         ) {
           throw new Error(`Unsupported parent thinking level: ${parentThinking}`);
         }
+        const owner = getDeliveryOwner(ctx)!;
         const running = await launchSubagent(params, ctx, parentThinking);
-
-        // Create a separate AbortController for the watcher
-        // (the tool's signal completes when we return)
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
+        startJob(running, owner);
 
         // Start widget refresh and status supervision when the first agent launches
         startWidgetRefresh();
         startStatusRefresh(pi);
-
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            const completionApi = selectCompletionApi(pi, runtime.pi);
-
-            if (result.ping) {
-              // Subagent is requesting help — steer a ping message with session path for resume
-              const sessionRef = `\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`;
-              completionApi.sendMessage(
-                {
-                  customType: "subagent_ping",
-                  content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
-                  display: true,
-                  details: {
-                    name: result.ping.name,
-                    message: result.ping.message,
-                    agent: running.agent,
-                    sessionFile: result.sessionFile,
-                  },
-                },
-                { triggerTurn: true, deliverAs: "steer" },
-              );
-              return;
-            }
-
-            const basePresentation = resolveResultPresentation(result, running.name);
-            const presentation = running.runtimePlan?.runtimeMismatch
-              ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
-              : basePresentation;
-
-            completionApi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name: running.name,
-                  task: running.task,
-                  agent: running.agent,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: result.sessionFile,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
-                  ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            selectCompletionApi(pi, runtime.pi).sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name: running.name, task: running.task, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
 
         // Return immediately
         return {
@@ -1909,11 +1944,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         return new Text(theme.fg("dim", text), 0, 0);
       },
 
-      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
+        const params = { ...input, sessionPath: resolve(ctx.cwd, input.sessionPath) };
         const name = params.name ?? "Resume";
         const { autoExit, interactive } = resolveResumeLaunchBehavior(params);
         const startTime = Date.now();
-        const id = Math.random().toString(16).slice(2, 10);
+        const id = randomUUID();
 
         if (!isTerminalAvailable()) {
           return muxUnavailableResult();
@@ -1928,14 +1964,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        const owner = getDeliveryOwner(ctx);
+        if (!owner) throw new Error('Resume requires a persistent parent session');
         // Record entry count before resuming so we can extract new messages
-        const entryCountBefore = getNewEntries(params.sessionPath, 0).length;
-
-        const surface = createSubagentPane(name);
-        if (params.message) {
-          setPaneTask(surface, params.message);
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        const entries = getNewEntries(params.sessionPath, 0);
+        const entryCountBefore = entries.length;
+        const header = entries[0];
+        if (header?.type !== "session") throw new Error(`Invalid session header: ${params.sessionPath}`);
+        const resumeCwd = resolveLaunchCwd(ctx.cwd, typeof header.cwd === "string" ? header.cwd : undefined);
 
         // Build pi resume command
         const parts = ["pi", "--session", commandShell.quote(params.sessionPath)];
@@ -1973,6 +2009,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           PI_SUBAGENT_SESSION: params.sessionPath,
           PI_SUBAGENT_ID: id,
           PI_SUBAGENT_ACTIVITY_FILE: activityFile,
+          PI_SUBAGENT_EXIT_FILE: `${activityFile}.exit`,
           PI_SUBAGENT_AUTO_EXIT: autoExit ? "1" : "0",
         };
         if (process.env.PI_CODING_AGENT_DIR) {
@@ -1980,7 +2017,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         const command = commandShell.withCompletionSentinel(
-          commandShell.withEnvironment(parts.join(" "), resumeEnvironment),
+          commandShell.withCwd(commandShell.withEnvironment(parts.join(" "), resumeEnvironment), resumeCwd),
         );
         const launchScriptFile = join(
           artifactDir,
@@ -1992,15 +2029,20 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             .replace(/-+/g, "-")
             .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}${commandShell.scriptExtension}`,
         );
-        runScriptInPane(surface, command, {
-          scriptPath: launchScriptFile,
-          scriptPreamble: [
-            `# Subagent resume script for ${name}`,
-            `# Generated: ${new Date().toISOString()}`,
-            `# Session: ${params.sessionPath}`,
-            `# Surface: ${surface}`,
-            ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-          ].join("\n"),
+        const { surface, result: terminalId } = await launchInNewPane(name, params.message, getShellReadyDelayMs(), (surface) => {
+          const identity = terminalIdentity(surface);
+          if (!identity) throw new Error(`Resume pane ${surface} disappeared`);
+          runScriptInPane(surface, command, {
+            scriptPath: launchScriptFile,
+            scriptPreamble: [
+              `# Subagent resume script for ${name}`,
+              `# Generated: ${new Date().toISOString()}`,
+              `# Session: ${params.sessionPath}`,
+              `# Surface: ${surface}`,
+              ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
+            ].join("\n"),
+          });
+          return identity;
         });
 
         // Register as a running subagent for widget tracking
@@ -2008,11 +2050,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           id,
           name,
           task: params.message ?? "resumed session",
+          terminalId,
+          cwd: resumeCwd,
+          entryCountBefore,
           surface,
           startTime,
           sessionFile: params.sessionPath,
           launchScriptFile,
           activityFile,
+          exitFile: `${activityFile}.exit`,
           autoExit,
           interactive,
           runtimePlan: undefined,
@@ -2022,94 +2068,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         startWidgetRefresh();
         startStatusRefresh(pi);
 
-        // Fire-and-forget watcher
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            const completionApi = selectCompletionApi(pi, runtime.pi);
-
-            if (result.ping) {
-              const sessionRef = `\n\nSession: ${params.sessionPath}\nResume: pi --session ${params.sessionPath}`;
-              completionApi.sendMessage(
-                {
-                  customType: "subagent_ping",
-                  content: `Sub-agent "${result.ping.name}" needs help (${formatElapsed(result.elapsed)}):\n\n${result.ping.message}${sessionRef}`,
-                  display: true,
-                  details: {
-                    name: result.ping.name,
-                    message: result.ping.message,
-                    sessionFile: params.sessionPath,
-                  },
-                },
-                { triggerTurn: true, deliverAs: "steer" },
-              );
-              return;
-            }
-
-            const allEntries = getNewEntries(params.sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            const basePresentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: params.sessionPath },
-              name,
-            );
-            const presentation = running.runtimePlan?.runtimeMismatch
-              ? `${basePresentation}\n\nRuntime warning: ${running.runtimePlan.runtimeMismatch}`
-              : basePresentation;
-
-            completionApi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name,
-                  task: params.message ?? "resumed session",
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: params.sessionPath,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(running.runtimePlan ? { runtimePlan: running.runtimePlan } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            if (!shouldDeliverSubagentCompletion(running)) {
-              running.lifecycle = markDelivery(running.lifecycle, "suppressed");
-              runningSubagents.delete(running.id);
-              updateWidget();
-              return;
-            }
-            running.lifecycle = markDelivery(running.lifecycle, "delivered");
-            runningSubagents.delete(running.id);
-            updateWidget();
-            selectCompletionApi(pi, runtime.pi).sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Resume error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
+        startJob(running, owner);
 
         return {
           content: [{
@@ -2190,11 +2149,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const icon = failed
           ? theme.fg("error", "✗")
           : theme.fg("success", "✓");
-        const status = errorMessage
-          ? "failed (provider/agent error)"
-          : failed
-            ? `failed (exit ${exitCode})`
-            : "completed";
+        const status = failed ? `failed (exit ${exitCode})` : "completed";
         const agentTag = details.agent ? theme.fg("dim", ` (${details.agent})`) : "";
 
         const header = `${icon} ${theme.fg("toolTitle", theme.bold(name))}${agentTag} ${theme.fg("dim", "—")} ${status} ${theme.fg("dim", `(${elapsed})`)}`;
@@ -2214,6 +2169,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Build content for the box
         const contentLines = [header];
+        if (typeof details.cleanupWarning === "string") contentLines.push(theme.fg("warning", details.cleanupWarning));
 
         if (options.expanded) {
           // Full view: complete summary + session info

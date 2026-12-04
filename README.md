@@ -521,6 +521,20 @@ spawning: false
 
 ---
 
+## Subagent startup and result recovery
+
+Each new Pi job must publish activity identifying that job within 60 seconds (`PI_SUBAGENT_STARTUP_TIMEOUT_MS`). Before that acknowledgement, an early process exit or a missed deadline is a startup failure, not a successful empty result. After startup, silence only produces a warning (default five minutes; `PI_SUBAGENT_STALL_WARNING_MS`); it never kills a long-running build. Both overrides are positive integers in milliseconds, set in the coordinator environment.
+
+Jobs and outcomes are recorded under the parent session’s `artifacts/<session-id>/subagent-jobs/` directory. Resume **the same parent session** to restore its watchers and replay results without a recorded receipt. A different session does not collect those jobs. A result is stored before closing the terminal; an unconfirmed close is reported separately from the child’s exit status. These records apply to jobs launched after the update; they cannot reconstruct previously orphaned jobs.
+
+## Temporary build and test panes
+
+Use `herdr_task` for a **finite** command, for example `{ "label": "Client tests", "command": "dotnet test src/Client.sln", "timeoutSeconds": 900 }`. The command runs in the current project in a new, unfocused tab (PowerShell on Windows; Bash on Unix). The tool returns the process exit code and output tail; command failures are tool errors. Use explicit exit codes in multi-step scripts when earlier failures should be terminal. The timeout defaults to 15 minutes; the task pane is closed on success, failure, timeout or cancellation. The tool records the owning session, job, pane and terminal identity. If cleanup was not confirmed before a restart, the owning session shows the identity for manual inspection; unrelated panes are never swept.
+
+Use the regular `herdr` tool for an interactive shell or persistent server. Manually created tabs do **not** participate in task cleanup. `tab_create` returns a tab **and** a root pane: `run` and `stop` target the root **pane**, not the tab.
+
+After updating the local package, reload Pi (`/reload`) or start a fresh session. To exercise task panes on a real Herdr server without calling a model, run `node --test test/integration/task-pane.test.ts` from inside Herdr.
+
 ## Tools Widget
 
 Every sub-agent session displays a compact tools widget showing available and denied tools. Toggle with `Ctrl+J`:

@@ -253,6 +253,22 @@ export function sendHerdrEscape(surface: string): void {
   herdrExec(["pane", "send-keys", surface, "Escape"]);
 }
 
+export function terminalIdentity(surface: string): string | null {
+  let raw: string;
+  try { raw = herdrExec(["pane", "get", surface]); }
+  catch (error) { if (parsePaneGetError(error).kind === "missing") return null; throw error; }
+  const pane = JSON.parse(raw)?.result?.pane;
+  if (pane?.pane_id !== surface || typeof pane.terminal_id !== "string") throw new Error(`Unknown terminal identity for ${surface}`);
+  return pane.terminal_id;
+}
+
+export function closeOwnedSurface(surface: string, expected: string, lookup = terminalIdentity, close = closeHerdrSurface): void {
+  const actual = lookup(surface);
+  if (actual === null) return; // manual close is already clean
+  if (!expected || actual !== expected) throw new Error(`Refusing to close ${surface}: terminal identity changed`);
+  close(surface);
+}
+
 export function closeHerdrSurface(surface: string): void {
   herdrExec(["pane", "close", surface]);
 }

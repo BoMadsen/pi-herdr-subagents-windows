@@ -1,6 +1,20 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
+import { readSubagentActivityFile } from "./activity.ts";
+
+interface PiChildWatch {
+  id: string;
+  surface: string;
+  activityFile: string;
+  cwd?: string;
+  launchScriptFile?: string;
+  startupTimeoutMs?: number;
+  stallWarningMs?: number;
+  onStall?: (message: string) => void;
+}
 
 const ABORT_MESSAGE = "Aborted while waiting for subagent to finish";
+const PANE_DISAPPEARED = "Subagent pane disappeared before completion evidence was recorded.";
 const TERMINAL_SENTINEL = /__SUBAGENT_DONE_(\d+)__/;
 
 export interface CompletionResult {
@@ -12,6 +26,7 @@ export interface CompletionResult {
 
 export interface CompletionOptions {
   intervalMs: number;
+  piChild?: PiChildWatch;
   readTerminalTail: () => Promise<string>;
   inspectPane?: () => Promise<import("./lifecycle.ts").PaneInspection>;
   /** Bounded artifact grace after explicit pane disappearance. Default: 500ms. */
@@ -22,6 +37,8 @@ export interface CompletionOptions {
   ) => void;
   sessionFile?: string;
   sentinelFile?: string;
+  /** Per-job replayable record; unlike legacy session.exit, never consumed on read. */
+  exitFile?: string;
   onTick?: (elapsedSeconds: number) => void;
 }
 
@@ -61,15 +78,15 @@ export function interpretExitSidecar(data: unknown): CompletionResult {
   };
 }
 
-function consumeExitSidecar(sessionFile: string | undefined): CompletionResult | null {
-  if (!sessionFile) return null;
+function consumeExitSidecar({sessionFile, exitFile: perJob}: CompletionOptions): CompletionResult | null {
+  if (!sessionFile && !perJob) return null;
 
-  const exitFile = `${sessionFile}.exit`;
+  const exitFile = perJob ?? `${sessionFile}.exit`;
   if (!existsSync(exitFile)) return null;
 
   try {
     const result = interpretExitSidecar(JSON.parse(readFileSync(exitFile, "utf8")));
-    rmSync(exitFile, { force: true });
+    if (!perJob) rmSync(exitFile, { force: true });
     return result;
   } catch {
     // The child may still be writing the file. Retry on the next polling cycle.
@@ -83,7 +100,7 @@ function terminalExitCode(screen: string): number | null {
 }
 
 function completionArtifact(options: CompletionOptions): CompletionResult | null {
-  const sidecar = consumeExitSidecar(options.sessionFile);
+  const sidecar = consumeExitSidecar(options);
   if (sidecar) return sidecar;
   if (options.sentinelFile && existsSync(options.sentinelFile)) {
     return { reason: "sentinel", exitCode: 0 };
@@ -125,7 +142,7 @@ function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void
   });
 }
 
-export async function waitForCompletion(
+async function waitForEvidence(
   signal: AbortSignal,
   options: CompletionOptions,
 ): Promise<CompletionResult> {
@@ -134,28 +151,26 @@ export async function waitForCompletion(
   for (;;) {
     if (signal.aborted) throw new Error(ABORT_MESSAGE);
 
-    const sidecarResult = consumeExitSidecar(options.sessionFile);
-    if (sidecarResult) return sidecarResult;
-
-    if (options.sentinelFile && existsSync(options.sentinelFile)) {
-      return { reason: "sentinel", exitCode: 0 };
-    }
+    const artifact = completionArtifact(options);
+    if (artifact) return artifact;
 
     try {
       const exitCode = terminalExitCode(await options.readTerminalTail());
-      if (exitCode !== null) return { reason: "sentinel", exitCode };
+      if (!signal.aborted && exitCode !== null) return { reason: "sentinel", exitCode };
     } catch {
       // Terminal reads are only sentinel/output probes; Herdr status is polled
       // independently below, even when terminal reads succeed.
     }
 
+    if (signal.aborted) throw new Error(ABORT_MESSAGE);
     if (options.inspectPane) {
       let inspection: import("./lifecycle.ts").PaneInspection;
       try {
         inspection = await options.inspectPane();
-      } catch {
-        inspection = { kind: "unavailable", error: "inspectPane threw" };
+      } catch (error) {
+        inspection = { kind: "unavailable", error: String(error) };
       }
+      if (signal.aborted) throw new Error(ABORT_MESSAGE);
       const observedAt = Date.now();
       options.onPaneInspection?.(inspection, observedAt);
       if (inspection.kind === "missing") {
@@ -166,12 +181,103 @@ export async function waitForCompletion(
         return {
           reason: "error",
           exitCode: 1,
-          errorMessage: "Subagent pane disappeared before completion evidence was recorded.",
+          errorMessage: PANE_DISAPPEARED,
         };
       }
     }
 
     options.onTick?.(Math.floor((Date.now() - startedAt) / 1000));
     await abortableDelay(options.intervalMs, signal);
+  }
+}
+
+function timeoutMs(override: number | undefined, env: string | undefined, fallback: number): number {
+  const value = override ?? Number(env);
+  return Number.isSafeInteger(value) && value > 0 && value <= 2_147_483_647 ? value : fallback;
+}
+
+function diagnosticText(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\p{Cc}]+/gu, " ").trim().slice(-800);
+}
+
+export async function waitForCompletion(signal: AbortSignal, options: CompletionOptions): Promise<CompletionResult> {
+  const child = options.piChild;
+  if (!child) return waitForEvidence(signal, options);
+
+  const startupMs = timeoutMs(child.startupTimeoutMs, process.env.PI_SUBAGENT_STARTUP_TIMEOUT_MS, 60_000);
+  const stallMs = timeoutMs(child.stallWarningMs, process.env.PI_SUBAGENT_STALL_WARNING_MS, 300_000);
+  const deadline = Date.now() + startupMs;
+  let lastProgress = Date.now();
+  let lastSequence: number | undefined;
+  let lastEvent = "none";
+  let warned = false;
+  let tail = "";
+  let probeError = "";
+  const stop = new AbortController();
+  const watchSignal = AbortSignal.any([signal, stop.signal]);
+
+  const diagnostics = (reason: string, exitCode = 1): CompletionResult => ({
+    reason: "error", exitCode,
+    errorMessage: [reason, `Job: ${child.id}; pane: ${child.surface}; cwd: ${child.cwd ?? "not recorded"}`,
+      `Activity: ${child.activityFile}`, child.launchScriptFile && `Launcher: ${child.launchScriptFile}`,
+      probeError && `Last probe error: ${probeError}`, tail && `Last terminal output: ${tail}`,
+    ].filter(Boolean).join("\n"),
+  });
+
+  // Disk supervision is independent of Herdr IPC. A wedged read/inspection must
+  // not prevent the startup deadline, cancellation, or a later completion sidecar.
+  const supervise = async (): Promise<CompletionResult> => {
+    for (;;) {
+      if (watchSignal.aborted) throw new Error(ABORT_MESSAGE);
+      const artifact = completionArtifact(options);
+      if (artifact) return artifact;
+      const read = readSubagentActivityFile(child.activityFile, child.id);
+      const now = Date.now();
+      if (read.ok && (lastSequence !== read.activity.sequence || lastEvent !== read.activity.latestEvent)) {
+        lastSequence = read.activity.sequence;
+        lastEvent = read.activity.latestEvent;
+        lastProgress = now;
+        warned = false;
+      }
+      if (lastSequence === undefined && now >= deadline) {
+        return diagnostics(`Pi child did not acknowledge startup within ${startupMs}ms (activity ${read.ok ? "unseen" : read.reason}).`);
+      }
+      if (lastSequence !== undefined && !warned && now - lastProgress >= stallMs) {
+        warned = true;
+        try {
+          child.onStall?.(`Pi job ${child.id} (pane ${child.surface}) has reported no progress for ${Math.floor((now - lastProgress) / 1000)}s; last event: ${lastEvent}. Still monitoring; the child has not been stopped.`);
+        } catch { /* Notification failure must never terminate a running child. */ }
+      }
+      await abortableDelay(Math.min(options.intervalMs, lastSequence === undefined ? deadline - now : stallMs), watchSignal);
+    }
+  };
+
+  try {
+    const result = await Promise.race([waitForEvidence(watchSignal, {
+      ...options,
+      async readTerminalTail() {
+        try {
+          const screen = await options.readTerminalTail();
+          if (screen.trim()) tail = diagnosticText(screen);
+          return screen;
+        } catch (error) {
+          probeError = diagnosticText(String(error));
+          throw error;
+        }
+      },
+      onPaneInspection(inspection, now) {
+        if (inspection.kind !== "present" && inspection.error) probeError = diagnosticText(inspection.error);
+        options.onPaneInspection?.(inspection, now);
+      },
+    }), supervise()]);
+    if (result.reason === "sentinel" && lastSequence === undefined && !readSubagentActivityFile(child.activityFile, child.id).ok) {
+      return diagnostics(`Pi exited with code ${result.exitCode} before acknowledging startup.`, result.exitCode || 1);
+    }
+    if (result.reason === "error" && result.errorMessage === PANE_DISAPPEARED) {
+      return diagnostics(result.errorMessage);
+    }
+    return result;
+  } finally {
+    stop.abort();
   }
 }
